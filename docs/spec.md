@@ -19,13 +19,13 @@ specifies the first version, which never merges freed blocks.
 
 ## 2. Constants
 
-| Name | Value | Meaning |
-|---|---|---|
-| unit | 16 bytes | All sizes are rounded up to a multiple of it |
-| class n | n = 0 … 12 | Block size `16 · 2^n`: 16 B, 32 B, … 64 KiB |
-| page | 64 KiB | One Wasm page, the same size as class 12; the Region grows in pages |
-| `Ptr` | `Nat32` | Byte offset in the Region ÷ 16 |
-| `NIL` | `0xFFFF_FFFF` | "No block", marks the end of a free list |
+| Name            | Value          | Meaning                                                                              |
+| --------------- | -------------- | ------------------------------------------------------------------------------------ |
+| unit            | 16 bytes       | All sizes are rounded up to a multiple of it                                         |
+| class n         | n = 0 … 12     | Block size `16 · 2^n`: 16 B, 32 B, … 64 KiB                                          |
+| page            | 64 KiB         | One Wasm page, the same size as class 12; the Region grows in pages                  |
+| `Ptr`           | `Nat32`        | Byte offset in the Region ÷ 16                                                       |
+| `NIL`           | `0xFFFF_FFFF`  | "No block", marks the end of a free list                                             |
 | max Region size | 2^20 − 1 pages | Just under 64 GiB. Every offset then fits a `Ptr`, and no block's `Ptr` equals `NIL` |
 
 - **Alignment:** a block of class n always starts at a byte offset that is a
@@ -61,6 +61,7 @@ The first parameter is named `self` so that calls can use dot notation
 (`state.alloc(size)`).
 
 **Preconditions and behavior:**
+
 - **`alloc` / `allocChecked`:**
   - `size ≥ 1`; `alloc(0)` traps.
   - They trap or return `null` when the Region can't grow: `Region.grow`
@@ -147,6 +148,7 @@ pop(n):         block = heads[n] * 16; heads[n] = the Ptr in the first 4 bytes o
 `stats()` counters in `alloc`, `free`, `push` and `pop`.
 
 Notes:
+
 - **Runs never come from the free lists.** Nothing tracks which free pages
   are next to each other, so a run always takes fresh pages. A freed run's
   pages go onto the class-12 list one by one, where they serve requests of
@@ -161,6 +163,7 @@ Notes:
   offset XOR size, which the algorithm above guarantees.
 
 **Cost:**
+
 - **alloc:** at most 13 free-list checks, at most 12 splits (one 4-byte store
   each) and at most one `Region.grow`.
 - **free:** one 4-byte store, or k stores for a run of k pages.
@@ -192,6 +195,7 @@ They run in sequence, starting from an empty allocator; offsets are in bytes.
 ## 7. Invariants and debug check
 
 After every operation:
+
 1. Every free block of class n starts at a multiple of `16 · 2^n` and lies
    inside the Region.
 2. Free blocks and allocated blocks never overlap, and together they cover
