@@ -11,7 +11,7 @@ import BuddyAlloc "../../src";
 import Tracked "../../src/Tracked";
 
 actor class Holder() {
-  let heap = BuddyAlloc.new();
+  let heap = BuddyAlloc.new(32);
   // Every allocated block, with its size and its number.
   let blocks = List.empty<(BuddyAlloc.Ptr, Nat, Nat)>();
   var next = 0;
@@ -32,7 +32,7 @@ actor class Holder() {
     for (_ in Nat.range(0, n)) {
       let s = size(next);
       let p = heap.alloc(s);
-      heap.region.storeBlob(BuddyAlloc.offset(p), bytes(next, s));
+      heap.region.storeBlob(heap.offset(p), bytes(next, s));
       blocks.add((p, s, next));
       next += 1;
     };
@@ -51,7 +51,7 @@ actor class Holder() {
   /// Checks every block's bytes and the allocator's invariants.
   public query func verify() : async () {
     for ((p, s, i) in blocks.values()) {
-      assert heap.region.loadBlob(BuddyAlloc.offset(p), s) == bytes(i, s);
+      assert heap.region.loadBlob(heap.offset(p), s) == bytes(i, s);
     };
     Tracked.checkState(heap, blocks.values().map<(BuddyAlloc.Ptr, Nat, Nat), (BuddyAlloc.Ptr, Nat)>(func(p, s, _) = (p, s)));
   };

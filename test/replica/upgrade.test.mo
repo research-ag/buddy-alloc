@@ -14,6 +14,7 @@ actor {
 
     let h2 = await (system Holder.Holder)(#upgrade h)();
     assert (await h2.stats()) == before;
+    assert before.unitBytes == 32;
     assert (await h2.count()) == count;
     await h2.verify();
 
