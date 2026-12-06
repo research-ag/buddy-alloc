@@ -181,7 +181,10 @@ mops test
   before it is freed.
 - `test/churn.test.mo`: the Region's size against the live bytes under
   churn.
-- `test/limits.test.mo`: `allocChecked` when the Region can't grow.
+- `test/limits.test.mo`: `allocChecked` when the Region can't grow: past
+  `maxPages`, and when `Region.grow` fails.
+- `test/cap.test.mo`: the Region grows to exactly `maxPages`, and its last
+  page works like any other.
 - `test/replica/traps.test.mo`: what traps, and with which message.
 - `test/replica/checks.test.mo`: `Tracked` finds broken allocators: wrong
   counters, misaligned blocks, blocks outside the Region, gaps, overlaps and
