@@ -21,7 +21,8 @@ A buddy allocator for variable-size byte blocks in a single Motoko `Region`
 - **No merging** of freed blocks in this version. The layout already allows
   adding it later.
 
-The full specification is in [docs/spec.md](docs/spec.md).
+The full specification is in
+[docs/spec.md](https://github.com/research-ag/buddy-alloc/blob/main/docs/spec.md).
 
 ```
 mops add buddy-alloc
@@ -137,29 +138,30 @@ a list of its allocated blocks, for example after an upgrade.
 
 ## Costs
 
-Measured with `mops bench` (moc 2.2.5, wasm-opt -O3, pocket-ic):
+Measured with `mops bench` (moc 2.2.8, wasm-opt -O3, pocket-ic 15.0.0):
 instructions per operation, averaged over 1000 operations of one size. The
-benchmarks are in `bench/`.
+benchmarks are in
+[`bench/`](https://github.com/research-ag/buddy-alloc/tree/main/bench).
 
 | Operation                     |  16 B |  91 B | 1 KiB | 64 KiB | 100 KiB |
 | :---------------------------- | ----: | ----: | ----: | -----: | ------: |
-| alloc, block on its free list | 1_150 | 1_170 | 1_450 |  1_150 |   1_540 |
-| alloc, splitting free pages   | 1_951 | 1_989 | 2_539 |  1_190 |   1_560 |
-| alloc, growing the Region     | 1_992 | 2_030 | 2_587 |  1_757 |   1_508 |
-| free                          |   947 |   987 | 1_547 | 40_927 |  81_583 |
+| alloc, block on its free list | 1_130 | 1_130 | 1_130 |  1_130 |   1_408 |
+| alloc, splitting free pages   | 1_854 | 1_857 | 1_903 |  1_130 |   1_408 |
+| alloc, growing the Region     | 1_856 | 1_859 | 1_912 |  1_625 |   1_376 |
+| free                          |   848 |   855 |   910 |  1_851 |   3_511 |
 
 - 100 KiB is a run of 2 pages: runs always take fresh pages, so every alloc
   row grows the Region for it. 64 KiB is class 12: it takes a whole page and
   never splits.
 - On the IC, the first write to a 4 KiB page of stable memory in a message
-  costs about 40_000 instructions more, and a first read some more too. A
-  free writes the block's first 4 bytes, so freeing a block of 4 KiB or more
-  always touches a page of its own, and freeing a run touches each of its
-  pages.
+  costs extra. A free writes the block's first 4 bytes, so freeing a block of
+  4 KiB or more always touches a page of its own, and freeing a run touches
+  each of its pages: freeing a 64 KiB block costs about 1_000 instructions
+  more than freeing a 16-byte one.
 - The cost doesn't depend on how full the allocator is: with the UTXO-set
-  size mix, 1000 allocations cost 1.08 M, 1.14 M and 1.12 M instructions on
+  size mix, 1000 allocations cost 1.03 M, 1.02 M and 1.02 M instructions on
   allocators holding 1000, 10_000 and 100_000 blocks
-  (`bench/workload.bench.mo`).
+  ([`bench/workload.bench.mo`](https://github.com/research-ag/buddy-alloc/blob/main/bench/workload.bench.mo)).
 
 Space: no per-block overhead. Rounding up to the class size wastes less than
 half a block, and a run wastes less than one page. In the churn test (the
@@ -173,27 +175,38 @@ utilization.
 mops test
 ```
 
-- `test/examples.test.mo`: the worked examples of the spec, with every free
-  list compared after each step; class boundaries; runs and the reuse of
-  their pages.
-- `test/random.test.mo`: long random sequences through `Tracked`, in three
+The tests are in
+[`test/`](https://github.com/research-ag/buddy-alloc/tree/main/test):
+
+- `examples.test.mo`: the worked examples of the spec, with every free list
+  compared after each step; class boundaries; runs and the reuse of their
+  pages.
+- `random.test.mo`: long random sequences through `Tracked`, in three
   scenarios (mixed sizes, small sizes, sizes at the class boundaries), with
   invariants checked every 500 operations and every block's bytes checked
   before it is freed.
-- `test/churn.test.mo`: the Region's size against the live bytes under
-  churn.
-- `test/limits.test.mo`: `allocChecked` when the Region can't grow: past
+- `churn.test.mo`: the Region's size against the live bytes under churn.
+- `limits.test.mo`: `allocChecked` when the Region can't grow: past
   `maxPages`, and when `Region.grow` fails.
-- `test/cap.test.mo`: the Region grows to exactly `maxPages`, and its last
-  page works like any other.
-- `test/replica/traps.test.mo`: what traps, and with which message.
-- `test/replica/checks.test.mo`: `Tracked` finds broken allocators: wrong
+- `cap.test.mo`: the Region grows to exactly `maxPages`, and its last page
+  works like any other.
+- `replica/traps.test.mo`: what traps, and with which message.
+- `replica/checks.test.mo`: `Tracked` finds broken allocators: wrong
   counters, misaligned blocks, blocks outside the Region, gaps, overlaps and
   cycles.
-- `test/replica/upgrade.test.mo`: the state and the blocks' contents survive
-  a canister upgrade.
-- `test/readme.test.mo`: the code of this README.
+- `replica/upgrade.test.mo`: the state and the blocks' contents survive a
+  canister upgrade.
+- `readme.test.mo`: the code of this README.
+
+## Formatting
+
+```bash
+mops format
+npx -y prettier --write '**/*.{json,md}'
+```
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See
+[LICENSE](https://github.com/research-ag/buddy-alloc/blob/main/LICENSE) and
+[NOTICE](https://github.com/research-ag/buddy-alloc/blob/main/NOTICE).

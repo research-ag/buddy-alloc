@@ -21,7 +21,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: latest
+          node-version: 24
       - name: Install mops
         uses: caffeinelabs/setup-mops@v1
 
@@ -53,7 +53,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: latest
+          node-version: 24
       - name: Install mops
         uses: caffeinelabs/setup-mops@v1
 
@@ -80,7 +80,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: latest
+          node-version: 24
       - name: Install mops
         uses: caffeinelabs/setup-mops@v1
 
