@@ -1,7 +1,7 @@
 // @testmode wasi
-// The Region grows to exactly `maxPages` (2^20 − 1 pages, just under
-// 64 GiB). The last page's `Ptr` is below `nil`, the Region's last bytes
-// can be used, and one more page is refused.
+// With 16-byte units, the Region grows to exactly `maxPages` (2^20 − 1
+// pages, just under 64 GiB). The last page's `Ptr` is below `nil`, the
+// Region's last bytes can be used, and one more page is refused.
 //
 // wasi maps stable memory lazily, so this takes no real memory where the
 // host allows a 64 GiB mapping. Where it doesn't, the test checks that the
@@ -14,9 +14,9 @@ import Runtime "mo:core/Runtime";
 import BuddyAlloc "../src";
 import Tracked "../src/Tracked";
 
-let heap = Tracked.new();
+let heap = Tracked.new(16);
 let s = heap.state;
-let max = BuddyAlloc.maxPages;
+let max = s.maxPages();
 
 // A run of maxPages − 1 pages, then one 64 KiB block: the Region is full.
 switch (heap.allocChecked((max - 1 : Nat) * BuddyAlloc.pageBytes)) {
@@ -37,9 +37,9 @@ switch (heap.allocChecked((max - 1 : Nat) * BuddyAlloc.pageBytes)) {
     // The last page starts at (2^20 − 2) · 64 KiB. Its Ptr is 0xFFFF_E000,
     // and even its last 16-byte unit, 0xFFFF_EFFF, is below nil.
     assert last == 0xFFFF_E000;
-    assert BuddyAlloc.offset(last) == ((max - 1 : Nat) * BuddyAlloc.pageBytes).toNat64();
+    assert s.offset(last) == ((max - 1 : Nat) * BuddyAlloc.pageBytes).toNat64();
     // The Region's last 4 bytes.
-    let end = BuddyAlloc.offset(last) + 65_532;
+    let end = s.offset(last) + 65_532;
     s.region.storeNat32(end, 0xDEAD_BEEF);
     assert s.region.loadNat32(end) == 0xDEAD_BEEF;
     heap.check();

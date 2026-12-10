@@ -18,7 +18,7 @@ actor {
   // a 91-byte block allocated next to it. Free lists of classes 0–11 are
   // not empty.
   func healthy() : Tracked.Tracked {
-    let heap = Tracked.new();
+    let heap = Tracked.new(16);
     ignore heap.alloc(16);
     ignore heap.alloc(91);
     heap.check();
@@ -67,7 +67,7 @@ actor {
   public func outside() : async () {
     let heap = healthy();
     let s = heap.state;
-    s.region.storeNat32(BuddyAlloc.offset(s.heads[11]), 4096);
+    s.region.storeNat32(s.offset(s.heads[11]), 4096);
     s.freeBlocks[11] += 1;
     heap.check();
   };
@@ -76,7 +76,7 @@ actor {
   public func gap() : async () {
     let heap = healthy();
     let s = heap.state;
-    s.heads[5] := s.region.loadNat32(BuddyAlloc.offset(s.heads[5]));
+    s.heads[5] := s.region.loadNat32(s.offset(s.heads[5]));
     s.freeBlocks[5] -= 1;
     heap.check();
   };
@@ -96,7 +96,7 @@ actor {
   public func cycle() : async () {
     let heap = healthy();
     let s = heap.state;
-    s.region.storeNat32(BuddyAlloc.offset(s.heads[6]), s.heads[6]);
+    s.region.storeNat32(s.offset(s.heads[6]), s.heads[6]);
     heap.check();
   };
 
@@ -110,7 +110,7 @@ actor {
     };
     let s = heap.state;
     let list = Tracked.freeList(s, 6);
-    s.region.storeNat32(BuddyAlloc.offset(list[2]), list[1]);
+    s.region.storeNat32(s.offset(list[2]), list[1]);
     heap.check();
   };
 

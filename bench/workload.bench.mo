@@ -47,7 +47,7 @@ module {
     // allocated, every other one freed. Returns it with the sizes of the
     // live blocks and the live blocks themselves.
     func prepared(fill : Nat, seed : Nat64) : (BuddyAlloc.State, [(BuddyAlloc.Ptr, Nat)]) {
-      let s = BuddyAlloc.new();
+      let s = BuddyAlloc.new(16);
       let sizes = Sizes(seed);
       let all = Array.tabulate<(BuddyAlloc.Ptr, Nat)>(
         2 * fill,

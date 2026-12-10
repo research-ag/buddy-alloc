@@ -7,13 +7,13 @@
 // before it is freed: an overlap that slipped past the checks would show up
 // as changed bytes.
 //
-// Three scenarios, each with a seed of its own, grow, churn and drain the
-// allocator, then free everything:
+// Scenarios, each with a unit and a seed of its own, grow, churn and drain
+// the allocator, then free everything:
 // - mixed: mostly small (16 and 91 bytes, as in the UTXO set, and 1–400
 //   bytes), some from 1 KiB to 64 KiB, and a few runs over 64 KiB;
-// - small: 1–64 bytes, so blocks are split deep and classes 0–2 churn;
-// - boundaries: one byte below, at and above every class size and every
-//   multiple of 64 KiB up to 3 pages.
+// - small: 1–64 bytes, so blocks are split deep and the small classes churn;
+// - boundaries: one byte below, at and above every class size of the unit
+//   and every multiple of 64 KiB up to 3 pages.
 import Array "mo:core/Array";
 import Debug "mo:core/Debug";
 import List "mo:core/List";
@@ -30,16 +30,16 @@ type Block = { p : BuddyAlloc.Ptr; size : Nat; first : Nat8 };
 // The bytes of a block: first, first + 1, … (mod 256).
 func bytes(b : Block) : Blob = Array.tabulate<Nat8>(b.size, func i = b.first +% (i % 256).toNat8()).toBlob();
 
-func scenario(name : Text, seed : Nat64, opsPerPhase : Nat, randomSize : Rng.Rng -> Nat) {
+func scenario(name : Text, unit : Nat, seed : Nat64, opsPerPhase : Nat, randomSize : Rng.Rng -> Nat) {
   let rng = Rng.Rng(seed);
-  let heap = Tracked.new();
+  let heap = Tracked.new(unit);
   let s = heap.state;
   let blocks = List.empty<Block>();
 
   func alloc() {
     let size = randomSize(rng);
     let b = { p = heap.alloc(size); size; first = rng.nat8() };
-    s.region.storeBlob(BuddyAlloc.offset(b.p), bytes(b));
+    s.region.storeBlob(s.offset(b.p), bytes(b));
     blocks.add(b);
   };
 
@@ -49,7 +49,7 @@ func scenario(name : Text, seed : Nat64, opsPerPhase : Nat, randomSize : Rng.Rng
     let b = blocks.at(j);
     blocks.put(j, blocks.at(blocks.size() - 1 : Nat));
     ignore blocks.removeLast();
-    assert s.region.loadBlob(BuddyAlloc.offset(b.p), b.size) == bytes(b);
+    assert s.region.loadBlob(s.offset(b.p), b.size) == bytes(b);
     heap.free(b.p, b.size);
   };
 
@@ -64,7 +64,7 @@ func scenario(name : Text, seed : Nat64, opsPerPhase : Nat, randomSize : Rng.Rng
   func report(phase : Text) {
     let live = blocks.foldLeft<Nat, Block>(0, func(sum, b) = sum + b.size);
     Debug.print(
-      name # ", " # phase # ": " # blocks.size().toText() # " blocks, " # live.toText() # " bytes live, Region " #
+      name # " (unit " # unit.toText() # "), " # phase # ": " # blocks.size().toText() # " blocks, " # live.toText() # " bytes live, Region " #
       s.stats().regionPages.toText() # " pages"
     );
   };
@@ -81,7 +81,7 @@ func scenario(name : Text, seed : Nat64, opsPerPhase : Nat, randomSize : Rng.Rng
   while (blocks.size() > 0) free();
   heap.check();
   let st = s.stats();
-  assert st.liveBlocks == Array.repeat<Nat>(0, BuddyAlloc.classes);
+  assert st.liveBlocks == Array.repeat<Nat>(0, s.classes());
   assert st.liveRunPages == 0;
 
   // Freed blocks are reused: allocating the same sizes again doesn't grow
@@ -95,25 +95,21 @@ func scenario(name : Text, seed : Nat64, opsPerPhase : Nat, randomSize : Rng.Rng
   assert s.stats().regionPages == st.regionPages;
 };
 
-scenario(
-  "mixed",
-  0x6275_6464_795f_7465,
-  4000,
-  func rng {
-    let r = rng.natRange(0, 1000);
-    if (r < 400) 16 else if (r < 550) 91 else if (r < 830) rng.natRange(1, 401) else if (r < 980) rng.natRange(1024, 65_537) else rng.natRange(65_537, 300_000);
-  },
-);
+func mixed(rng : Rng.Rng) : Nat {
+  let r = rng.natRange(0, 1000);
+  if (r < 400) 16 else if (r < 550) 91 else if (r < 830) rng.natRange(1, 401) else if (r < 980) rng.natRange(1024, 65_537) else rng.natRange(65_537, 300_000);
+};
 
-scenario("small", 0x736d_616c_6c5f_7465, 6000, func rng = rng.natRange(1, 65));
-
-let boundaries : [Nat] = do {
+// The sizes one byte below, at and above every class size of a unit and
+// every multiple of 64 KiB up to 3 pages.
+func boundaries(unit : Nat) : [Nat] {
   let sizes = List.empty<Nat>();
-  for (n in Nat.range(0, BuddyAlloc.classes)) {
-    let size = 16 * 2 ** n;
+  var size = unit;
+  while (size <= BuddyAlloc.pageBytes) {
     sizes.add(size - 1 : Nat);
     sizes.add(size);
     sizes.add(size + 1);
+    size *= 2;
   };
   for (k in Nat.range(2, 4)) {
     let size = k * BuddyAlloc.pageBytes;
@@ -124,4 +120,14 @@ let boundaries : [Nat] = do {
   sizes.toArray();
 };
 
-scenario("boundaries", 0x626f_756e_6461_7279, 2000, func rng = boundaries[rng.natRange(0, boundaries.size())]);
+func atBoundaries(unit : Nat) : Rng.Rng -> Nat {
+  let sizes = boundaries(unit);
+  func rng = sizes[rng.natRange(0, sizes.size())];
+};
+
+scenario("mixed", 16, 0x6275_6464_795f_7465, 4000, mixed);
+scenario("mixed", 4096, 0x6d69_7865_645f_3132, 500, mixed);
+scenario("small", 8, 0x736d_616c_6c5f_7465, 6000, func rng = rng.natRange(1, 65));
+scenario("boundaries", 16, 0x626f_756e_6461_7279, 1000, atBoundaries(16));
+scenario("boundaries", 8, 0x626f_756e_645f_3038, 600, atBoundaries(8));
+scenario("boundaries", 32, 0x626f_756e_645f_3332, 600, atBoundaries(32));

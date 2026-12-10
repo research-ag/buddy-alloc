@@ -51,7 +51,7 @@ module {
       schema.rows.size(),
       func ri = sizes.map<Nat, () -> ()>(
         func size {
-          let s = BuddyAlloc.new();
+          let s = BuddyAlloc.new(16);
           switch ri {
             case 0 {
               // `ops` blocks of the size on its free list.
@@ -62,7 +62,7 @@ module {
             case 1 {
               // Enough free pages for all, and nothing else free.
               let pages = Array.tabulate<BuddyAlloc.Ptr>(
-                ops * BuddyAlloc.blockBytes(size) / BuddyAlloc.pageBytes + 1,
+                ops * s.blockBytes(size) / BuddyAlloc.pageBytes + 1,
                 func _ = s.alloc(BuddyAlloc.pageBytes),
               );
               for (p in pages.values()) s.free(p, BuddyAlloc.pageBytes);

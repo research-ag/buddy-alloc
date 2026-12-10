@@ -13,7 +13,7 @@
 /// ```motoko
 /// import Tracked "mo:buddy-alloc/Tracked";
 ///
-/// let heap = Tracked.new();
+/// let heap = Tracked.new(16);
 /// let p = heap.alloc(91);
 /// heap.check();
 /// heap.free(p, 91);
@@ -41,9 +41,10 @@ module {
     live : Map.Map<Ptr, Nat>;
   };
 
-  /// A new, empty allocator with tracking.
-  public func new() : Tracked = {
-    state = BuddyAlloc.new();
+  /// A new, empty allocator with tracking, with a unit of `unitBytes`
+  /// (see `BuddyAlloc.new`).
+  public func new(unitBytes : Nat) : Tracked = {
+    state = BuddyAlloc.new(unitBytes);
     live = Map.empty<Ptr, Nat>();
   };
 
@@ -90,7 +91,7 @@ module {
 
   /// Checks the invariants of an allocator against a complete list of its
   /// allocated blocks `(p, size)`:
-  /// 1. Every free block of class n is aligned to `16 · 2^n` and lies inside
+  /// 1. Every free block of class n is aligned to `unit · 2^n` and lies inside
   ///    the Region; every allocated block is aligned to its class (a run to a
   ///    page).
   /// 2. Free and allocated blocks never overlap, and together they cover the
@@ -100,10 +101,12 @@ module {
   ///    blocks.
   public func checkState(state : BuddyAlloc.State, live : Types.Iter<(Ptr, Nat)>) {
     let pages = state.region.size().toNat();
-    if (pages > BuddyAlloc.maxPages) fail("the Region has " # pages.toText() # " pages");
-    let regionUnits = pages * 4096;
+    if (pages > state.maxPages()) fail("the Region has " # pages.toText() # " pages");
+    let unit = state.unitBytes();
+    let pageUnits = BuddyAlloc.pageBytes / unit;
+    let regionUnits = pages * pageUnits;
 
-    // Every block as (start, length) in 16-byte units.
+    // Every block as (start, length) in units.
     var blocks : [var (Nat, Nat)] = VarArray.repeat<(Nat, Nat)>((0, 0), 64);
     var count = 0;
     func add(start : Nat, length : Nat) {
@@ -119,7 +122,7 @@ module {
     // block already visited, and moves up to the current block after 1, 2,
     // 4, ... steps. A list with a cycle comes back to `mark` within about
     // three times as many steps as it has distinct blocks.
-    for (n in Nat.range(0, BuddyAlloc.classes)) {
+    for (n in Nat.range(0, state.classes())) {
       let length = 2 ** n;
       var p = state.heads[n];
       var listed = 0;
@@ -143,7 +146,7 @@ module {
           markEvery *= 2;
           sinceMark := 0;
         };
-        p := state.region.loadNat32(BuddyAlloc.offset(p));
+        p := state.region.loadNat32(state.offset(p));
       };
       if (listed != state.freeBlocks[n]) {
         fail(
@@ -154,15 +157,15 @@ module {
     };
 
     // The allocated blocks.
-    let liveBlocks = VarArray.repeat<Nat>(0, BuddyAlloc.classes);
+    let liveBlocks = VarArray.repeat<Nat>(0, state.classes());
     var liveRunPages = 0;
     for ((p, size) in live) {
-      let length = BuddyAlloc.blockBytes(size) / 16;
+      let length = state.blockBytes(size) / unit;
       let alignment = if (size > BuddyAlloc.pageBytes) {
-        liveRunPages += length / 4096;
-        4096;
+        liveRunPages += length / pageUnits;
+        pageUnits;
       } else {
-        liveBlocks[BuddyAlloc.classOf(size)] += 1;
+        liveBlocks[state.classOf(size)] += 1;
         length;
       };
       let start = p.toNat();
@@ -171,7 +174,7 @@ module {
       };
       add(start, length);
     };
-    for (n in Nat.range(0, BuddyAlloc.classes)) {
+    for (n in Nat.range(0, state.classes())) {
       if (liveBlocks[n] != state.liveBlocks[n]) {
         fail(
           "class " # n.toText() # " has " # liveBlocks[n].toText() # " allocated blocks, counted " #
@@ -201,7 +204,7 @@ module {
     var p = state.heads[n];
     while (p != BuddyAlloc.nil) {
       list := list.concat([p]);
-      p := state.region.loadNat32(BuddyAlloc.offset(p));
+      p := state.region.loadNat32(state.offset(p));
     };
     list;
   };
@@ -210,17 +213,20 @@ module {
   // allocated blocks next to it.
   func record(self : Tracked, p : Ptr, size : Nat) {
     let start = p.toNat();
-    let length = BuddyAlloc.blockBytes(size) / 16;
-    let alignment = if (size > BuddyAlloc.pageBytes) 4096 else length;
+    let s = self.state;
+    let unit = s.unitBytes();
+    let pageUnits = BuddyAlloc.pageBytes / unit;
+    let length = s.blockBytes(size) / unit;
+    let alignment = if (size > BuddyAlloc.pageBytes) pageUnits else length;
     if (start % alignment != 0) fail("alloc(" # size.toText() # ") returned " # p.toText() # ", not aligned");
-    if (start + length > self.state.region.size().toNat() * 4096) {
+    if (start + length > s.region.size().toNat() * pageUnits) {
       fail("alloc(" # size.toText() # ") returned " # p.toText() # ", outside the Region");
     };
     // The nearest allocated block at or below p must end at or before it,
     // and the nearest above p must start at or after its end.
     switch (self.live.reverseEntriesFrom(p).next()) {
       case (?(q, qSize)) {
-        if (q.toNat() + BuddyAlloc.blockBytes(qSize) / 16 > start) {
+        if (q.toNat() + s.blockBytes(qSize) / unit > start) {
           fail("alloc(" # size.toText() # ") returned " # p.toText() # ", which overlaps block " # q.toText());
         };
       };

@@ -7,21 +7,25 @@ A buddy allocator for variable-size byte blocks in a single Motoko `Region`
   and can never shrink or be freed. A Region per size would waste up to 8 MiB
   each, so all sizes share one Region, with blocks of different sizes
   interleaved.
-- **Power-of-two classes** from 16 bytes (class 0) to 64 KiB (class 12). A
-  larger free block is split in halves to serve a smaller request. Every block
-  is aligned to its own size, and a block's buddy is at its offset XOR its
-  size.
+- **A unit chosen at creation:** a power of two from 8 bytes to 64 KiB. Sizes
+  are rounded up to a multiple of it, and a pointer counts units.
+- **Power-of-two classes** from one unit (class 0) to a 64 KiB page. A larger
+  free block is split in halves to serve a smaller request. Every block is
+  aligned to its own size, and a block's buddy is at its offset XOR its size.
 - **A sized interface.** The caller passes the size to every call and keeps
   it, as with Rust's allocator interface. Blocks therefore have no header and
   store no length: an allocated block holds only the caller's bytes.
 - **Requests over 64 KiB** get a run of whole 64 KiB pages.
-- **Constant time** for blocks of 64 KiB or less: `alloc` checks at most 13
-  free lists and splits at most 12 times, and `free` is one 4-byte store.
+- **Constant time** for blocks of 64 KiB or less: `alloc` checks at most 14
+  free lists and splits at most 13 times, and `free` is one 4-byte store.
   Freeing a run of k pages takes k stores, one per page.
 - **No merging** of freed blocks in this version. The layout already allows
   adding it later.
 
-The full specification is in [docs/spec.md](docs/spec.md).
+The design is specified in [docs/spec.md](docs/spec.md), with the unit fixed
+at 16 bytes; that version is on the branch `initial-package-16`. This version
+takes the unit as a parameter. With a unit of 16 bytes it allocates the same
+blocks as the spec: its worked examples are tested at that unit.
 
 ```
 mops add buddy-alloc
@@ -34,15 +38,15 @@ import BuddyAlloc "mo:buddy-alloc";
 import Region "mo:core/Region";
 
 // In a persistent actor, keep the State in a top-level `let`.
-let heap = BuddyAlloc.new();
+let heap = BuddyAlloc.new(16);
 
 // Store bytes: allocate their size and write them at the block's offset.
 let data : Blob = "\01\02\03 some bytes";
 let p = heap.alloc(data.size());
-heap.region.storeBlob(BuddyAlloc.offset(p), data);
+heap.region.storeBlob(heap.offset(p), data);
 
 // The caller keeps the size, to read the bytes back...
-assert heap.region.loadBlob(BuddyAlloc.offset(p), data.size()) == data;
+assert heap.region.loadBlob(heap.offset(p), data.size()) == data;
 
 // ...and to free the block.
 heap.free(p, data.size());
@@ -54,8 +58,27 @@ switch (heap.allocChecked(91)) {
 };
 ```
 
-A `Ptr` is a `Nat32`: the block's byte offset divided by 16. It reaches just
-under 64 GiB.
+A `Ptr` is a `Nat32`: the block's byte offset divided by the unit.
+
+## Choosing the unit
+
+| Unit   | Classes | Largest Region | A 16-byte request takes |
+| :----- | ------: | -------------: | ----------------------: |
+| 8 B    |      14 |         32 GiB |                    16 B |
+| 16 B   |      13 |         64 GiB |                    16 B |
+| 32 B   |      12 |        128 GiB |                    32 B |
+| 64 B   |      11 |        256 GiB |                    64 B |
+| 64 KiB |       1 |        256 TiB |                  64 KiB |
+
+- **Space:** a request takes the smallest block of the form `unit · 2^n` that
+  holds it. A unit larger than the common sizes wastes space: in the churn
+  test with the UTXO-set size mix, units of 8 and 16 bytes give the same
+  Region at 89% utilization, 32-byte units only 52%.
+- **Reach:** a pointer counts units, so the Region can hold 2^32 units, less
+  one page (`maxPages`).
+- **Speed:** an operation costs the same for every unit (see Costs).
+- **At least 8 bytes:** room for two 4-byte pointers, as the doubly linked
+  free lists of merging will need.
 
 ## Interface
 
@@ -64,25 +87,30 @@ module BuddyAlloc {
   type Ptr = Nat32;
   type State;   // a stable type: keep it with the actor's state
   type Stats = {
+    unitBytes : Nat;       // the unit
     regionPages : Nat;     // the Region's size in pages
-    freeBlocks : [Nat];    // per class 0..12, blocks on the free list
-    liveBlocks : [Nat];    // per class 0..12, blocks currently allocated
+    freeBlocks : [Nat];    // per class, blocks on the free list
+    liveBlocks : [Nat];    // per class, blocks currently allocated
     liveRunPages : Nat;    // pages in currently allocated runs
   };
 
-  func new() : State;
+  func new(unitBytes : Nat) : State;                     // a power of two, 8 to 65536
   func alloc(self : State, size : Nat) : Ptr;            // traps if the Region can't grow
   func allocChecked(self : State, size : Nat) : ?Ptr;    // null instead
   func free(self : State, p : Ptr, size : Nat);          // size: exactly as allocated
-  func offset(p : Ptr) : Nat64;                          // byte offset in the Region
+  func offset(self : State, p : Ptr) : Nat64;            // byte offset in the Region
   func region(self : State) : Region;                    // also the field `region`
   func stats(self : State) : Stats;
 
-  func classOf(size : Nat) : Nat;                        // 1 ≤ size ≤ 64 KiB
-  func blockBytes(size : Nat) : Nat;                     // the bytes a size occupies
+  func unitBytes(self : State) : Nat;
+  func classes(self : State) : Nat;                      // from one unit to a page
+  func maxPages(self : State) : Nat;                     // 2^32 units, less one page
+  func classOf(self : State, size : Nat) : Nat;          // 1 ≤ size ≤ 64 KiB
+  func blockBytes(self : State, size : Nat) : Nat;       // the bytes a size occupies
 }
 ```
 
+- `new` traps if the unit isn't a power of two from 8 to 65536.
 - `size` must be at least 1: `alloc(0)` traps.
 - The caller reads and writes within the first `size` bytes of its block, at
   `offset(p)`. A new block's contents are unspecified: it may hold old data or
@@ -91,22 +119,22 @@ module BuddyAlloc {
   never allocated is undefined behavior: there is no header to check against.
   Use the debug variant `Tracked` in tests to catch it.
 - `alloc` and `allocChecked` fail when `Region.grow` fails, or when the Region
-  would pass `maxPages` (2^20 − 1 pages). The allocator is unchanged then.
+  would pass `maxPages`. The allocator is unchanged then.
 
 ## How it works
 
 - **Free lists:** one per class, singly linked and last-in first-out. A free
-  block's first 4 bytes hold the next block of its list. The list heads and
-  the counters are in the `State` record, not in the Region.
+  block's first 4 bytes hold the next block of its list. The list heads, the
+  counters and the unit are in the `State` record, not in the Region.
 - **Allocation:** the request's class n is the smallest with
-  `16 · 2^n ≥ size`. It takes the first free block of class n or larger, or a
-  fresh page when there is none, and splits it down to class n. The caller
+  `unit · 2^n ≥ size`. It takes the first free block of class n or larger, or
+  a fresh page when there is none, and splits it down to class n. The caller
   gets the lower half at every split; the upper halves go on their free
   lists.
 - **Freeing** pushes the whole class block onto its free list.
 - **Runs:** a request over 64 KiB always takes fresh pages at the end of the
-  Region. A freed run's pages go onto the class-12 list one by one, where they
-  serve requests of 64 KiB or less.
+  Region. A freed run's pages go onto the page class's list one by one, where
+  they serve requests of 64 KiB or less.
 - **No trimming:** a request uses its whole class block, for example 128 bytes
   for a 91-byte request. Giving the unused end back to smaller lists leaks
   under steady allocate/free traffic: the freed block comes back as pieces
@@ -126,7 +154,7 @@ covering the Region exactly without overlaps, and the counters of `stats`.
 ```motoko
 import Tracked "mo:buddy-alloc/Tracked";
 
-let heap = Tracked.new();
+let heap = Tracked.new(16);
 let p = heap.alloc(91);
 heap.check();
 heap.free(p, 91);
@@ -137,35 +165,50 @@ a list of its allocated blocks, for example after an upgrade.
 
 ## Costs
 
-Measured with `mops bench` (moc 2.2.5, wasm-opt -O3, pocket-ic):
-instructions per operation, averaged over 1000 operations of one size. The
-benchmarks are in `bench/`.
+Measured with `mops bench` (moc 2.2.5, wasm-opt -O3, pocket-ic) with 16-byte
+units: instructions per operation, averaged over 1000 operations of one size.
+The benchmarks are in `bench/`.
 
 | Operation                     |  16 B |  91 B | 1 KiB | 64 KiB | 100 KiB |
 | :---------------------------- | ----: | ----: | ----: | -----: | ------: |
-| alloc, block on its free list | 1_150 | 1_170 | 1_450 |  1_150 |   1_540 |
-| alloc, splitting free pages   | 1_951 | 1_989 | 2_539 |  1_190 |   1_560 |
-| alloc, growing the Region     | 1_992 | 2_030 | 2_587 |  1_757 |   1_508 |
-| free                          |   947 |   987 | 1_547 | 40_927 |  81_583 |
+| alloc, block on its free list | 1_233 | 1_253 | 1_533 |  1_233 |   1_659 |
+| alloc, splitting free pages   | 2_062 | 2_100 | 2_649 |  1_273 |   1_719 |
+| alloc, growing the Region     | 2_103 | 2_141 | 2_699 |  1_895 |   1_627 |
+| free                          |   987 | 1_027 | 1_607 | 40_967 |  81_777 |
 
 - 100 KiB is a run of 2 pages: runs always take fresh pages, so every alloc
-  row grows the Region for it. 64 KiB is class 12: it takes a whole page and
-  never splits.
+  row grows the Region for it. 64 KiB is the page class: it takes a whole
+  page and never splits.
 - On the IC, the first write to a 4 KiB page of stable memory in a message
   costs about 40_000 instructions more, and a first read some more too. A
   free writes the block's first 4 bytes, so freeing a block of 4 KiB or more
   always touches a page of its own, and freeing a run touches each of its
   pages.
 - The cost doesn't depend on how full the allocator is: with the UTXO-set
-  size mix, 1000 allocations cost 1.08 M, 1.14 M and 1.12 M instructions on
+  size mix, 1000 allocations cost 1.17 M, 1.22 M and 1.20 M instructions on
   allocators holding 1000, 10_000 and 100_000 blocks
   (`bench/workload.bench.mo`).
+- Nor on the unit: an 8-byte allocation from the free list costs 1_233
+  instructions with units of 8, 16, 32 and 64 bytes (`bench/units.bench.mo`).
+
+**Against the fixed unit.** The version with the unit fixed at 16 bytes
+(branch `initial-package-16`), on the same benchmarks:
+
+| Operation (16 B)                | Fixed unit | Unit in `State` |   Difference |
+| :------------------------------ | ---------: | --------------: | -----------: |
+| alloc, block on its free list   |      1_150 |           1_233 |  +83 (+7.2%) |
+| alloc, splitting free pages     |      1_951 |           2_062 | +111 (+5.7%) |
+| alloc, growing the Region       |      1_992 |           2_103 | +111 (+5.6%) |
+| free                            |        947 |             987 |  +40 (+4.2%) |
+| UTXO mix, 100_000 blocks: alloc |      1_116 |           1_199 |  +83 (+7.4%) |
+| UTXO mix, 100_000 blocks: free  |      1_217 |           1_257 |  +40 (+3.3%) |
+
+The unit is read from the `State` once per call; the rest of the difference
+is passing it down and computing the shifts and the page class from it. No
+operation allocates on the heap, in either version.
 
 Space: no per-block overhead. Rounding up to the class size wastes less than
-half a block, and a run wastes less than one page. In the churn test (the
-UTXO-set size mix of the spec's appendix B, 100_000 blocks, then a million
-random allocations and frees), the Region doesn't grow and stays at about 89%
-utilization.
+half a block, and a run wastes less than one page.
 
 ## Tests
 
@@ -173,25 +216,28 @@ utilization.
 mops test
 ```
 
-- `test/examples.test.mo`: the worked examples of the spec, with every free
-  list compared after each step; class boundaries; runs and the reuse of
-  their pages.
-- `test/random.test.mo`: long random sequences through `Tracked`, in three
-  scenarios (mixed sizes, small sizes, sizes at the class boundaries), with
+- `test/examples.test.mo`: the worked examples of the spec at 16-byte units,
+  with every free list compared after each step; class boundaries; runs and
+  the reuse of their pages; worked examples with units of 8 and 32 bytes and
+  64 KiB.
+- `test/random.test.mo`: long random sequences through `Tracked`, in six
+  scenarios (mixed sizes at units of 16 bytes and 4 KiB, small sizes at 8
+  bytes, sizes at the class boundaries at 8, 16 and 32 bytes), with
   invariants checked every 500 operations and every block's bytes checked
   before it is freed.
 - `test/churn.test.mo`: the Region's size against the live bytes under
-  churn.
+  churn, with units of 8, 16 and 32 bytes.
 - `test/limits.test.mo`: `allocChecked` when the Region can't grow: past
-  `maxPages`, and when `Region.grow` fails.
-- `test/cap.test.mo`: the Region grows to exactly `maxPages`, and its last
-  page works like any other.
-- `test/replica/traps.test.mo`: what traps, and with which message.
+  `maxPages`, and when `Region.grow` fails; and `maxPages` for each unit.
+- `test/cap.test.mo`: with 16-byte units, the Region grows to exactly
+  `maxPages`, and its last page works like any other.
+- `test/replica/traps.test.mo`: what traps, and with which message,
+  including units that aren't allowed.
 - `test/replica/checks.test.mo`: `Tracked` finds broken allocators: wrong
   counters, misaligned blocks, blocks outside the Region, gaps, overlaps and
   cycles.
-- `test/replica/upgrade.test.mo`: the state and the blocks' contents survive
-  a canister upgrade.
+- `test/replica/upgrade.test.mo`: the state, its unit and the blocks'
+  contents survive a canister upgrade.
 - `test/readme.test.mo`: the code of this README.
 
 ## License
