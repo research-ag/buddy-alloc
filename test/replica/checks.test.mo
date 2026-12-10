@@ -100,6 +100,20 @@ actor {
     heap.check();
   };
 
+  // A free list of three blocks whose last links back to its second, so
+  // the cycle doesn't pass through the head.
+  public func tailCycle() : async () {
+    let heap = healthy();
+    let blocks = [heap.alloc(1024), heap.alloc(1024), heap.alloc(1024)];
+    for (p in blocks.values()) {
+      heap.free(p, 1024);
+    };
+    let s = heap.state;
+    let list = Tracked.freeList(s, 6);
+    s.region.storeNat32(s.offset(list[2]), list[1]);
+    heap.check();
+  };
+
   // An allocation that returns a block the tracker has as allocated.
   public func allocOverlap() : async () {
     let heap = healthy();
@@ -121,6 +135,7 @@ actor {
         ("gap", gap, "are in no block"),
         ("overlap", overlap, "overlaps the one before it"),
         ("cycle", cycle, "has a cycle"),
+        ("tailCycle", tailCycle, "has a cycle"),
         ("allocOverlap", allocOverlap, "which overlaps block"),
       ].values()
     ) {
