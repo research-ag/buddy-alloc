@@ -1,0 +1,26 @@
+[package]
+name = "buddy-alloc"
+version = "0.1.0"
+description = "Buddy allocator for variable-size byte blocks in a single stable-memory Region: power-of-two classes from 16 B to 64 KiB, runs of whole pages above, no per-block header"
+repository = "https://github.com/research-ag/buddy-alloc"
+keywords = [ "allocator", "buddy", "region", "stable-memory", "malloc" ]
+license = "Apache-2.0"
+files = [ "src/**/*.mo" ]
+
+[dependencies]
+core = "2.7.1"
+
+[dev-dependencies]
+bench-helper = "0.0.4"
+
+[toolchain]
+moc = "2.2.5"
+wasmtime = "51.0.0"
+pocket-ic = "15.0.0"
+wasm-opt = "133"
+mo-fmt = "0.5.0"
+
+# wasm-opt pass for `mops bench`, as the block explorer deploys: the
+# benchmarks then measure optimized code.
+[optimize]
+level = "O3"
