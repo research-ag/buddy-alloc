@@ -115,13 +115,19 @@ module {
       count += 1;
     };
 
-    // The free lists. A list can't be longer than the Region has units: a
-    // cycle stops there.
+    // The free lists. A cycle is found by Brent's algorithm: `mark` is a
+    // block already visited, and moves up to the current block after 1, 2,
+    // 4, ... steps. A list with a cycle comes back to `mark` within about
+    // three times as many steps as it has distinct blocks.
     for (n in Nat.range(0, BuddyAlloc.classes)) {
       let length = 2 ** n;
       var p = state.heads[n];
       var listed = 0;
+      var mark = BuddyAlloc.nil;
+      var sinceMark = 0;
+      var markEvery = 1;
       while (p != BuddyAlloc.nil) {
+        if (p == mark) fail("the free list of class " # n.toText() # " has a cycle");
         let start = p.toNat();
         if (start % length != 0) {
           fail("free block " # p.toText() # " of class " # n.toText() # " is not aligned");
@@ -131,7 +137,12 @@ module {
         };
         add(start, length);
         listed += 1;
-        if (listed > regionUnits) fail("the free list of class " # n.toText() # " has a cycle");
+        sinceMark += 1;
+        if (sinceMark == markEvery) {
+          mark := p;
+          markEvery *= 2;
+          sinceMark := 0;
+        };
         p := state.region.loadNat32(BuddyAlloc.offset(p));
       };
       if (listed != state.freeBlocks[n]) {
