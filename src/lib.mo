@@ -25,7 +25,8 @@
 /// heap.free(p, 5);
 /// ```
 ///
-/// The full specification is in `docs/spec.md`.
+/// The full specification is in
+/// [docs/spec.md](https://github.com/research-ag/buddy-alloc/blob/main/docs/spec.md).
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
