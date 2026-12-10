@@ -16,8 +16,9 @@ A buddy allocator for variable-size byte blocks in a single Motoko `Region`
   it, as with Rust's allocator interface. Blocks therefore have no header and
   store no length: an allocated block holds only the caller's bytes.
 - **Requests over 64 KiB** get a run of whole 64 KiB pages.
-- **Constant time.** `alloc` checks at most 14 free lists and splits at most
-  13 times; `free` is one 4-byte store.
+- **Constant time** for blocks of 64 KiB or less: `alloc` checks at most 14
+  free lists and splits at most 13 times, and `free` is one 4-byte store.
+  Freeing a run of k pages takes k stores, one per page.
 - **No merging** of freed blocks in this version. The layout already allows
   adding it later.
 
