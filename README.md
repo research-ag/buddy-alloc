@@ -158,15 +158,15 @@ benchmarks are in
   4 KiB or more always touches a page of its own, and freeing a run touches
   each of its pages: freeing a 64 KiB block costs about 1_000 instructions
   more than freeing a 16-byte one.
-- The cost doesn't depend on how full the allocator is: with the UTXO-set
-  size mix, 1000 allocations cost 1.03 M, 1.02 M and 1.02 M instructions on
+- The cost doesn't depend on how full the allocator is: with a skewed size
+  mix (mostly 16-byte blocks, a few of 57 to 187 bytes), 1000 allocations cost 1.03 M, 1.02 M and 1.02 M instructions on
   allocators holding 1000, 10_000 and 100_000 blocks
   ([`bench/workload.bench.mo`](https://github.com/research-ag/buddy-alloc/blob/main/bench/workload.bench.mo)).
 
 Space: no per-block overhead. Rounding up to the class size wastes less than
 half a block, and a run wastes less than one page. In the churn test (the
-UTXO-set size mix of the spec's appendix B, 100_000 blocks, then a million
-random allocations and frees), the Region doesn't grow and stays at about 89%
+same size mix, 100_000 blocks, then a million random allocations and
+frees), the Region doesn't grow and stays at about 89%
 utilization.
 
 ## Tests
