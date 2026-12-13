@@ -75,7 +75,7 @@ The first parameter is named `self` so that calls can use dot notation
   - The caller reads and writes within the first `size` bytes of its block,
     at `offset(p)`.
   - A newly allocated block's contents are unspecified: it may hold old data
-    or free-list pointers. Only blocks cut from freshly grown pages are zero.
+    or free-list pointers, even when it was cut from a freshly grown page.
     The caller must write before it reads.
 
 ## 4. State

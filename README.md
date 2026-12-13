@@ -138,17 +138,17 @@ a list of its allocated blocks, for example after an upgrade.
 
 ## Costs
 
-Measured with `mops bench` (moc 2.2.8, wasm-opt -O3, pocket-ic 15.0.0):
-instructions per operation, averaged over 1000 operations of one size. The
-benchmarks are in
+Measured with `mops bench` (mops 3.8.2, moc 2.2.8, wasm-opt -O3, pocket-ic
+15.0.0): instructions per operation, averaged over 1000 operations of one
+size. The benchmarks are in
 [`bench/`](https://github.com/research-ag/buddy-alloc/tree/main/bench).
 
 | Operation                     |  16 B |  91 B | 1 KiB | 64 KiB | 100 KiB |
 | :---------------------------- | ----: | ----: | ----: | -----: | ------: |
 | alloc, block on its free list | 1_130 | 1_130 | 1_130 |  1_130 |   1_408 |
-| alloc, splitting free pages   | 1_854 | 1_857 | 1_903 |  1_130 |   1_408 |
-| alloc, growing the Region     | 1_856 | 1_859 | 1_912 |  1_625 |   1_376 |
-| free                          |   848 |   855 |   910 |  1_851 |   3_511 |
+| alloc, splitting free pages   | 1_857 | 1_881 | 2_091 |  1_130 |   1_408 |
+| alloc, growing the Region     | 1_859 | 1_883 | 2_100 |  1_625 |   1_376 |
+| free                          |   851 |   879 | 1_098 |  1_863 |   3_535 |
 
 - 100 KiB is a run of 2 pages: runs always take fresh pages, so every alloc
   row grows the Region for it. 64 KiB is class 12: it takes a whole page and
