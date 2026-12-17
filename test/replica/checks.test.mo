@@ -6,6 +6,8 @@
 // A trap ends a call, so each case runs in a call of its own, and the test
 // checks that the call failed.
 import Error "mo:core/Error";
+import Map "mo:core/Map";
+import Nat "mo:core/Nat";
 import Region "mo:core/Region";
 import Runtime "mo:core/Runtime";
 import Text "mo:core/Text";
@@ -29,6 +31,42 @@ actor {
     let heap = healthy();
     let run = heap.alloc(100_000);
     heap.free(run, 100_000);
+    heap.check();
+  };
+
+  // A healthy allocator with two freed runs of 2 pages, at pages 1 and 3.
+  func withRuns() : Tracked.Tracked {
+    let heap = healthy();
+    let a = heap.alloc(100_000);
+    let b = heap.alloc(100_000);
+    heap.free(a, 100_000);
+    heap.free(b, 100_000);
+    heap.check();
+    heap;
+  };
+
+  // A freed-run page counter that is off by one.
+  public func wrongFreeRunCount() : async () {
+    let heap = withRuns();
+    heap.state.freeRunPages += 1;
+    heap.check();
+  };
+
+  // A freed run that doesn't start at a page.
+  public func runMisaligned() : async () {
+    let heap = withRuns();
+    let ?head = heap.state.runs.get(2) else Runtime.trap("no freed runs");
+    heap.state.runs.add(2, head + 1);
+    heap.check();
+  };
+
+  // A list of freed runs that comes back to its head.
+  public func runCycle() : async () {
+    let heap = withRuns();
+    let s = heap.state;
+    let ?head = s.runs.get(2) else Runtime.trap("no freed runs");
+    let second = s.region.loadNat32(BuddyAlloc.offset(head));
+    s.region.storeNat32(BuddyAlloc.offset(second), head);
     heap.check();
   };
 
@@ -130,6 +168,9 @@ actor {
         ("wrongFreeCount", wrongFreeCount, "free blocks, counted"),
         ("wrongLiveCount", wrongLiveCount, "allocated blocks, counted"),
         ("wrongRunCount", wrongRunCount, "runs have"),
+        ("wrongFreeRunCount", wrongFreeRunCount, "freed runs have"),
+        ("runMisaligned", runMisaligned, "is not aligned to a page"),
+        ("runCycle", runCycle, "has a cycle"),
         ("misaligned", misaligned, "is not aligned"),
         ("outside", outside, "is outside the Region"),
         ("gap", gap, "are in no block"),

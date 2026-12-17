@@ -2,6 +2,13 @@
 
 The shape of `BuddyAlloc.State`, which a canister stores, is part of the interface. A change to it is listed as **Breaking (stored state)**.
 
+## Unreleased
+
+- **Breaking (stored state):** freed runs are reused. A freed run stays whole, on a list of freed runs of its length, and serves later runs of that length or less; when the class lists are empty, it also serves smaller requests, page by page. Before, a freed run's pages went onto the class-12 list one by one, and every run took fresh pages, so allocating and freeing runs grew the Region every time. Freeing a run now writes only its first page.
+  - `State` has two new fields, `runs` and `freeRunPages`; `Stats` has `freeRunPages`.
+  - `StateV0` and `upgrade` migrate a 0.0.1 `State` in an actor's migration function.
+  - `Tracked` checks the freed runs, and `Tracked.freeRuns` lists them.
+
 ## 0.0.1
 
 - First version, as specified in `docs/spec.md`.

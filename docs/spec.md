@@ -14,7 +14,8 @@ specifies the first version, which never merges freed blocks.
 - **A sized interface.** The caller passes the size to every call and keeps
   it. Blocks therefore have no header and store no length; an allocated block
   holds only the caller's bytes.
-- **Requests over 64 KiB** get a run of whole 64 KiB pages.
+- **Requests over 64 KiB** get a run of whole 64 KiB pages. Freed runs stay
+  whole and are reused (since after 0.0.1).
 - **No merging:** freed blocks are never merged with their neighbors.
 
 ## 2. Constants
@@ -45,9 +46,11 @@ module BuddyAlloc {
     freeBlocks : [Nat];    // per class 0..12, blocks on the free list
     liveBlocks : [Nat];    // per class 0..12, blocks currently allocated
     liveRunPages : Nat;    // pages in currently allocated runs
+    freeRunPages : Nat;    // pages in freed runs
   };
 
   public func new() : State;
+  public func upgrade(old : StateV0) : State;                // from the State of 0.0.1
   public func alloc(self : State, size : Nat) : Ptr;
   public func allocChecked(self : State, size : Nat) : ?Ptr;  // null instead of a trap when the Region can't grow
   public func free(self : State, p : Ptr, size : Nat);
@@ -87,8 +90,13 @@ public type State = {
   freeBlocks : [var Nat];    // 13 counters, for stats()
   liveBlocks : [var Nat];    // 13 counters
   var liveRunPages : Nat;
+  runs : Map<Nat, Nat32>;    // freed runs: length in pages -> head of their list
+  var freeRunPages : Nat;
 };
 ```
+
+`StateV0`, the State of 0.0.1, is the same without `runs` and
+`freeRunPages`.
 
 - **Persistence:** the State is a stable type, kept in the actor with the
   rest of its state. Changing its fields later needs a migration.
@@ -112,7 +120,7 @@ alloc(size):
   n = classOf(u)
   m = smallest class >= n whose free list is not empty
   if there is none:
-    block = grow(1)                     // one fresh page
+    block = takeRun(1) or else grow(1)  // a page of a freed run, or a fresh one
     m = 12
   else:
     block = pop(m)
@@ -128,11 +136,23 @@ free(p, size):
 
 allocRun(u):                            // u > 64 KiB
   k = ceil(u / 64 KiB)
-  return grow(k) / 16                   // always k fresh pages at the end of the Region
+  return (takeRun(k) or else grow(k)) / 16
 
 freeRun(p, u):
-  k = ceil(u / 64 KiB)
-  for i in 0 ..< k: push(p * 16 + i * 64 KiB, 12)
+  pushRun(p * 16, ceil(u / 64 KiB))
+
+pushRun(run, k):                        // run: a byte offset; k pages
+  store runs[k] (or NIL) in the first 4 bytes of run; runs[k] = run / 16
+  freeRunPages += k
+
+takeRun(k):                             // the lower k pages of a freed run, or none
+  if freeRunPages < k: return none
+  r = the smallest key of runs with r >= k; if there is none: return none
+  run = runs[r] * 16
+  runs[r] = the Ptr in the first 4 bytes of run; remove r if that is NIL
+  freeRunPages -= r
+  if r > k: pushRun(run + k * 64 KiB, r - k)
+  return run
 
 grow(k):                                // returns the byte offset of the first new page
   if regionPages + k > 2^20 - 1: fail
@@ -149,10 +169,14 @@ pop(n):         block = heads[n] * 16; heads[n] = the Ptr in the first 4 bytes o
 
 Notes:
 
-- **Runs never come from the free lists.** Nothing tracks which free pages
-  are next to each other, so a run always takes fresh pages. A freed run's
-  pages go onto the class-12 list one by one, where they serve requests of
-  64 KiB or less. So a workload that keeps allocating and freeing runs grows
+- **Freed runs stay whole** (changed after 0.0.1, where a freed run's pages
+  went onto the class-12 list one by one and a run always took fresh pages,
+  so allocating and freeing runs grew the Region every time). A freed run
+  goes on the list of its length in `runs`, linked through its first 4
+  bytes. A key is removed when its list empties.
+- **Pages from the class-12 list never form a run.** Nothing tracks which
+  free pages are next to each other, and freed runs aren't merged with
+  freed runs next to them. So a workload that keeps allocating and freeing runs grows
   the Region by every run's pages, unless smaller requests use up the freed
   pages.
 - **No trimming.** A request uses its whole class block; for example, a
@@ -168,7 +192,8 @@ Notes:
 
 - **alloc:** at most 13 free-list checks, at most 12 splits (one 4-byte store
   each) and at most one `Region.grow`.
-- **free:** one 4-byte store, or k stores for a run of k pages.
+- **free:** one 4-byte store, for a run as well, plus a map update for a
+  run.
 - **Space:** no per-block overhead. Rounding up to the class size wastes less
   than half a block, and a run wastes less than one page.
 
@@ -191,21 +216,26 @@ They run in sequence, starting from an empty allocator; offsets are in bytes.
 4. `alloc(100 KiB)`:
    - A run of 2 pages: the Region grows to 3 pages.
    - Returns offset 65536.
-5. `free(65536 / 16, 100 KiB)`: pushes the pages at 65536 and 131072 onto the
-   class-12 list.
+5. `free(65536 / 16, 100 KiB)`: puts the run at 65536 on the list of freed
+   runs of 2 pages. The class lists don't change.
+6. `alloc(64 KiB)`: class 12, and the class-12 list is empty, so it takes
+   the page at 65536 from the freed run, and the page at 131072 becomes a
+   freed run of 1 page. Returns offset 65536.
 
 ## 7. Invariants and debug check
 
 After every operation:
 
 1. Every free block of class n starts at a multiple of `16 · 2^n` and lies
-   inside the Region.
-2. Free blocks and allocated blocks never overlap, and together they cover
-   the whole Region exactly.
+   inside the Region. Every freed run starts at a page and lies inside the
+   Region, and no list of freed runs is empty.
+2. Free blocks, freed runs and allocated blocks never overlap, and together
+   they cover the whole Region exactly.
    - An allocated block's extent is its whole class block, or k whole pages
      for a run.
 3. The Region has at most 2^20 − 1 pages.
-4. The `stats()` counters match the free lists and the allocated blocks.
+4. The `stats()` counters match the free lists, the freed runs and the
+   allocated blocks.
 
 Provide a debug variant, used only in tests, that tracks allocated blocks
 (pointer → size) and checks these invariants. It also catches a free with a
