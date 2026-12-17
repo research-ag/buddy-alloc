@@ -18,8 +18,8 @@ A buddy allocator for variable-size byte blocks in a single Motoko `Region`
 - **Constant time** for blocks of 64 KiB or less: `alloc` checks at most 13
   free lists and splits at most 12 times, and `free` is one 4-byte store.
   Freeing a run of k pages takes k stores, one per page.
-- **No merging** of freed blocks in this version. The layout already allows
-  adding it later.
+- **No merging on `free`.** `coalesce` merges free buddies on request, for
+  workloads where freed small blocks should serve larger requests.
 
 The full specification is in
 [docs/spec.md](https://github.com/research-ag/buddy-alloc/blob/main/docs/spec.md).
@@ -78,6 +78,7 @@ module BuddyAlloc {
   func offset(p : Ptr) : Nat64;                          // byte offset in the Region
   func region(self : State) : Region;                    // also the field `region`
   func stats(self : State) : Stats;
+  func coalesce(self : State);                           // merges free buddies
 
   func classOf(size : Nat) : Nat;                        // 1 ≤ size ≤ 64 KiB
   func blockBytes(size : Nat) : Nat;                     // the bytes a size occupies
@@ -105,6 +106,13 @@ module BuddyAlloc {
   gets the lower half at every split; the upper halves go on their free
   lists.
 - **Freeing** pushes the whole class block onto its free list.
+- **Merging:** `coalesce` merges every pair of free buddies, class by class
+  from 16 bytes up, so merges cascade up to whole pages. For each class it
+  reads the free list into a heap array, sorts it, and rebuilds the list in
+  address order, with merged pairs moved one class up. `free` never merges:
+  merging there would write two or three more pages per `free` (the buddy's
+  list neighbors), and it saves space only where freed small blocks would
+  otherwise sit unused while larger requests grow the Region.
 - **Runs:** a request over 64 KiB always takes fresh pages at the end of the
   Region. A freed run's pages go onto the class-12 list one by one, where they
   serve requests of 64 KiB or less.
@@ -163,6 +171,12 @@ benchmarks are in
   allocators holding 1000, 10_000 and 100_000 blocks
   ([`bench/workload.bench.mo`](https://github.com/research-ag/buddy-alloc/blob/main/bench/workload.bench.mo)).
 
+`coalesce` costs about 2_500 to 4_600 instructions per free block, measured
+on 1000 to 100_000 free 16-byte blocks (pocket-ic 16.1.0):
+0.29 to 0.46 billion instructions for 100_000 free blocks
+([`bench/coalesce.bench.mo`](https://github.com/research-ag/buddy-alloc/blob/main/bench/coalesce.bench.mo)).
+Its heap arrays take about 12 bytes per free block while it runs (measured).
+
 Space: no per-block overhead. Rounding up to the class size wastes less than
 half a block, and a run wastes less than one page. In the churn test (the
 UTXO-set size mix of the spec's appendix B, 100_000 blocks, then a million
@@ -185,6 +199,9 @@ The tests are in
   scenarios (mixed sizes, small sizes, sizes at the class boundaries), with
   invariants checked every 500 operations and every block's bytes checked
   before it is freed.
+- `coalesce.test.mo`: merging free buddies, up to whole pages and stopping
+  at allocated blocks; the 128 B to 256 B shift in demand; random rounds
+  with `coalesce` and invariant checks in between.
 - `churn.test.mo`: the Region's size against the live bytes under churn.
 - `limits.test.mo`: `allocChecked` when the Region can't grow: past
   `maxPages`, and when `Region.grow` fails.
