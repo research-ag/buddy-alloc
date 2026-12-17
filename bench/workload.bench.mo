@@ -12,8 +12,9 @@ module {
   // and 187 bytes, 2100 : 90 : 5 : 2 : 1 times as often. This bench measures
   // 1000 operations of that mix on allocators that already hold 1000, 10_000 or
   // 100_000 such blocks and have churned, so the free lists hold blocks of
-  // every size. Allocation and freeing are constant time: the cost doesn't
-  // depend on how full the allocator is.
+  // every size. Allocation and freeing are constant time: the computation
+  // doesn't depend on how full the allocator is. The page charges depend on
+  // how many pages the reused blocks lie on.
   //
   // Every cell runs on an allocator of its own, prepared in `init`, outside
   // the measurement. The alloc and free rows change the allocator, so a

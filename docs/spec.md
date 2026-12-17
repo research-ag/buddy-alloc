@@ -152,7 +152,9 @@ Notes:
 - **Runs never come from the free lists.** Nothing tracks which free pages
   are next to each other, so a run always takes fresh pages. A freed run's
   pages go onto the class-12 list one by one, where they serve requests of
-  64 KiB or less.
+  64 KiB or less. So a workload that keeps allocating and freeing runs grows
+  the Region by every run's pages, unless smaller requests use up the freed
+  pages.
 - **No trimming.** A request uses its whole class block; for example, a
   91-byte request takes a 128-byte block. Don't return the unused end of a
   block to smaller free lists. A block freed that way comes back in pieces
