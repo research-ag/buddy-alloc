@@ -10,8 +10,8 @@
 /// - **Sized interface.** The caller passes the size to every call and keeps
 ///   it. Blocks have no header and store no length: an allocated block holds
 ///   only the caller's bytes.
-/// - **Requests over 64 KiB** get a run of whole pages at the end of the
-///   Region.
+/// - **Requests over 64 KiB** get a run of whole pages: a freed run when one
+///   is large enough, else fresh pages at the end of the Region.
 /// - **No merging** of freed blocks in this version.
 ///
 /// ```motoko
@@ -27,6 +27,7 @@
 ///
 /// The full specification is in
 /// [docs/spec.md](https://github.com/research-ag/buddy-alloc/blob/main/docs/spec.md).
+import Map "mo:core/Map";
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";
@@ -55,6 +56,33 @@ module {
     liveBlocks : [var Nat];
     /// The number of pages in allocated runs.
     var liveRunPages : Nat;
+    /// Freed runs, by their number of pages: the head of a list of runs of
+    /// that many pages. A free run's first 4 bytes hold the next run of its
+    /// list. Lists are never empty: an emptied list's key is removed.
+    runs : Map.Map<Nat, Ptr>;
+    /// The number of pages in freed runs.
+    var freeRunPages : Nat;
+  };
+
+  /// The `State` of version 0.0.1, for `upgrade`.
+  public type StateV0 = {
+    region : Region.Region;
+    heads : [var Ptr];
+    freeBlocks : [var Nat];
+    liveBlocks : [var Nat];
+    var liveRunPages : Nat;
+  };
+
+  /// Converts the state of version 0.0.1 to the current one, for an actor's
+  /// migration function. The Region and every block stay where they are.
+  public func upgrade(old : StateV0) : State = {
+    region = old.region;
+    heads = old.heads;
+    freeBlocks = old.freeBlocks;
+    liveBlocks = old.liveBlocks;
+    var liveRunPages = old.liveRunPages;
+    runs = Map.empty<Nat, Ptr>();
+    var freeRunPages = 0;
   };
 
   /// Counters, for metrics.
@@ -67,6 +95,8 @@ module {
     liveBlocks : [Nat];
     /// The number of pages in currently allocated runs.
     liveRunPages : Nat;
+    /// The number of pages in freed runs.
+    freeRunPages : Nat;
   };
 
   // Constants
@@ -101,6 +131,8 @@ module {
     freeBlocks = VarArray.repeat<Nat>(0, classes);
     liveBlocks = VarArray.repeat<Nat>(0, classes);
     var liveRunPages = 0;
+    runs = Map.empty<Nat, Ptr>();
+    var freeRunPages = 0;
   };
 
   /// Allocates a block of at least `size` bytes and returns it. The caller
@@ -135,13 +167,7 @@ module {
     if (size > pageBytes) {
       let k = pagesOf(size);
       self.liveRunPages -= k;
-      var page = p;
-      var i = 0;
-      while (i < k) {
-        push(self, page, pageClass);
-        page += pageUnits;
-        i += 1;
-      };
+      pushRun(self, p, k);
       return;
     };
     let n = classOfSmall(size);
@@ -162,6 +188,7 @@ module {
     freeBlocks = self.freeBlocks.toArray();
     liveBlocks = self.liveBlocks.toArray();
     liveRunPages = self.liveRunPages;
+    freeRunPages = self.freeRunPages;
   };
 
   // Sizes
@@ -199,7 +226,10 @@ module {
     if (size == 0) Runtime.trap("BuddyAlloc.alloc: size 0");
     if (size > pageBytes) {
       let k = pagesOf(size);
-      let p = grow(self, k);
+      let p = switch (takeRun(self, k)) {
+        case (?p) p;
+        case null grow(self, k);
+      };
       if (p != nil) self.liveRunPages += k;
       return p;
     };
@@ -210,7 +240,10 @@ module {
     let block = if (m < classes) {
       pop(self, m);
     } else {
-      let p = grow(self, 1);
+      let p = switch (takeRun(self, 1)) {
+        case (?p) p;
+        case null grow(self, 1);
+      };
       if (p == nil) return nil;
       m := pageClass;
       p;
@@ -238,6 +271,27 @@ module {
     self.region.storeNat32(offset(p), self.heads[n]);
     self.heads[n] := p;
     self.freeBlocks[n] += 1;
+  };
+
+  // Freed runs. A run of k pages goes on the list of k: one 4-byte store,
+  // on its first page.
+  func pushRun(self : State, p : Ptr, k : Nat) {
+    let next = switch (self.runs.get(k)) { case (?q) q; case null nil };
+    self.region.storeNat32(offset(p), next);
+    self.runs.add(k, p);
+    self.freeRunPages += k;
+  };
+
+  // The lower k pages of the smallest freed run of at least k pages, or
+  // null. The rest of that run goes back as a run of its own.
+  func takeRun(self : State, k : Nat) : ?Ptr {
+    if (self.freeRunPages < k) return null;
+    let ?(r, p) = self.runs.entriesFrom(k).next() else return null;
+    let next = self.region.loadNat32(offset(p));
+    if (next == nil) self.runs.remove(r) else self.runs.add(r, next);
+    self.freeRunPages -= r;
+    if (r > k) pushRun(self, p + k.toNat32() * pageUnits, r - k);
+    ?p;
   };
 
   func pop(self : State, n : Nat) : Ptr {

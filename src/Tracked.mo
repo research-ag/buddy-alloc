@@ -94,11 +94,12 @@ module {
   /// 1. Every free block of class n is aligned to `16 · 2^n` and lies inside
   ///    the Region; every allocated block is aligned to its class (a run to a
   ///    page).
-  /// 2. Free and allocated blocks never overlap, and together they cover the
-  ///    whole Region exactly.
+  /// 2. Free blocks, freed runs and allocated blocks never overlap, and
+  ///    together they cover the whole Region exactly. Every freed run starts
+  ///    at a page, and no list of freed runs is empty.
   /// 3. The Region has at most `maxPages` pages.
-  /// 4. The counters of `stats()` match the free lists and the allocated
-  ///    blocks.
+  /// 4. The counters of `stats()` match the free lists, the freed runs and
+  ///    the allocated blocks.
   public func checkState(state : BuddyAlloc.State, live : Types.Iter<(Ptr, Nat)>) {
     let pages = state.region.size().toNat();
     if (pages > BuddyAlloc.maxPages) fail("the Region has " # pages.toText() # " pages");
@@ -154,6 +155,36 @@ module {
       };
     };
 
+    // The freed runs: every list non-empty, every run inside the Region.
+    var runPages = 0;
+    for ((k, head) in state.runs.entries()) {
+      if (k == 0) fail("a list of freed runs has 0 pages");
+      if (head == BuddyAlloc.nil) fail("the list of freed runs of " # k.toText() # " pages is empty");
+      let length = k * 4096;
+      var p = head;
+      var mark = BuddyAlloc.nil;
+      var sinceMark = 0;
+      var markEvery = 1;
+      while (p != BuddyAlloc.nil) {
+        if (p == mark) fail("the list of freed runs of " # k.toText() # " pages has a cycle");
+        let start = p.toNat();
+        if (start % 4096 != 0) fail("freed run " # p.toText() # " is not aligned to a page");
+        if (start + length > regionUnits) fail("freed run " # p.toText() # " is outside the Region");
+        add(start, length);
+        runPages += k;
+        sinceMark += 1;
+        if (sinceMark == markEvery) {
+          mark := p;
+          markEvery *= 2;
+          sinceMark := 0;
+        };
+        p := state.region.loadNat32(BuddyAlloc.offset(p));
+      };
+    };
+    if (runPages != state.freeRunPages) {
+      fail("freed runs have " # runPages.toText() # " pages, counted " # state.freeRunPages.toText());
+    };
+
     // The allocated blocks.
     let liveBlocks = VarArray.repeat<Nat>(0, BuddyAlloc.classes);
     var liveRunPages = 0;
@@ -202,6 +233,18 @@ module {
   public func freeList(state : BuddyAlloc.State, n : Nat) : [Ptr] {
     var list : [Ptr] = [];
     var p = state.heads[n];
+    while (p != BuddyAlloc.nil) {
+      list := list.concat([p]);
+      p := state.region.loadNat32(BuddyAlloc.offset(p));
+    };
+    list;
+  };
+
+  /// The freed runs of k pages, from the head of their list. Like
+  /// `freeList`, it doesn't check for a cycle.
+  public func freeRuns(state : BuddyAlloc.State, k : Nat) : [Ptr] {
+    var list : [Ptr] = [];
+    var p = switch (state.runs.get(k)) { case (?q) q; case null BuddyAlloc.nil };
     while (p != BuddyAlloc.nil) {
       list := list.concat([p]);
       p := state.region.loadNat32(BuddyAlloc.offset(p));

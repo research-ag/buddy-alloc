@@ -14,10 +14,12 @@ A buddy allocator for variable-size byte blocks in a single Motoko `Region`
 - **A sized interface.** The caller passes the size to every call and keeps
   it, as with Rust's allocator interface. Blocks therefore have no header and
   store no length: an allocated block holds only the caller's bytes.
-- **Requests over 64 KiB** get a run of whole 64 KiB pages.
+- **Requests over 64 KiB** get a run of whole 64 KiB pages, reusing a freed
+  run when one is large enough.
 - **Constant time** for blocks of 64 KiB or less: `alloc` checks at most 13
   free lists and splits at most 12 times, and `free` is one 4-byte store.
-  Freeing a run of k pages takes k stores, one per page.
+  Freeing a run is one store too, on its first page. Finding a freed run
+  takes a lookup in a map with one entry per run length.
 - **No merging** of freed blocks in this version. The layout already allows
   adding it later.
 
@@ -69,9 +71,12 @@ module BuddyAlloc {
     freeBlocks : [Nat];    // per class 0..12, blocks on the free list
     liveBlocks : [Nat];    // per class 0..12, blocks currently allocated
     liveRunPages : Nat;    // pages in currently allocated runs
+    freeRunPages : Nat;    // pages in freed runs
   };
+  type StateV0;  // the State of version 0.0.1
 
   func new() : State;
+  func upgrade(old : StateV0) : State;                   // migrates a 0.0.1 State
   func alloc(self : State, size : Nat) : Ptr;            // traps if the Region can't grow
   func allocChecked(self : State, size : Nat) : ?Ptr;    // null instead
   func free(self : State, p : Ptr, size : Nat);          // size: exactly as allocated
@@ -105,13 +110,17 @@ module BuddyAlloc {
   gets the lower half at every split; the upper halves go on their free
   lists.
 - **Freeing** pushes the whole class block onto its free list.
-- **Runs:** a request over 64 KiB always takes fresh pages at the end of the
-  Region. A freed run's pages go onto the class-12 list one by one, where they
-  serve requests of 64 KiB or less, but never another run. So allocating and
-  freeing runs grows the Region every time: 1000 rounds of allocating and
-  freeing 100 KiB leave a Region of 2000 pages (125 MiB) with nothing
-  allocated. The Region stops growing only when requests of 64 KiB or less
-  use up the freed pages, or at `maxPages`.
+- **Runs:** a request over 64 KiB takes k whole pages. A freed run stays
+  whole, on a list of freed runs of its length; the lists' heads are in a map
+  from length to head, in the `State`. A run takes the lower k pages of the
+  shortest freed run of at least k pages, and the rest of that run goes back
+  as a shorter freed run. Only when there is none does it take fresh pages at
+  the end of the Region.
+- **Freed runs serve smaller requests too.** When the free lists from a
+  request's class up to class 12 are all empty, the request takes the first
+  page of the shortest freed run before it grows the Region.
+- **Freed runs aren't merged** with freed runs next to them: two freed runs
+  of 2 pages don't serve a run of 4.
 - **No trimming:** a request uses its whole class block, for example 128 bytes
   for a 91-byte request. Giving the unused end back to smaller lists leaks
   under steady allocate/free traffic: the freed block comes back as pieces
@@ -119,6 +128,28 @@ module BuddyAlloc {
 - **No end offset:** the whole Region is always in use, as free blocks or
   allocated ones. It grows only when an allocation needs fresh pages, and then
   by exactly those pages.
+
+## Upgrading from 0.0.1
+
+Version 0.0.1's `State` has no freed-run fields, so a canister that keeps one
+needs a migration function on upgrade. `upgrade` keeps the Region and every
+block where they are:
+
+```motoko
+import BuddyAlloc "mo:buddy-alloc";
+
+(
+  with migration = func(old : { heap : BuddyAlloc.StateV0 }) : { heap : BuddyAlloc.State } = {
+    heap = BuddyAlloc.upgrade(old.heap);
+  }
+)
+actor {
+  let heap = BuddyAlloc.new();
+};
+```
+
+Runs freed under 0.0.1 are already single pages on the class-12 list; they
+stay there, and serve requests of 64 KiB or less as before.
 
 ## Debug variant
 
@@ -151,24 +182,28 @@ cost.
 
 ### Pages touched
 
-| Operation                                 | Region pages                                         |
-| :---------------------------------------- | :--------------------------------------------------- |
-| alloc, block on its free list             | reads the block's page (its free-list link)          |
-| alloc, splitting a larger free block      | reads and writes one page: the one holding the block |
-| alloc, growing the Region, 64 KiB or less | writes the new page when it splits it, else none     |
-| alloc, run of k pages                     | none (fresh pages)                                   |
-| free, 64 KiB or less                      | writes the block's page                              |
-| free, run of k pages                      | writes each of its k pages                           |
+| Operation                                  | Region pages                                                                             |
+| :----------------------------------------- | :--------------------------------------------------------------------------------------- |
+| alloc, block on its free list              | reads the block's page (its free-list link)                                              |
+| alloc, splitting a larger free block       | reads and writes one page: the one holding the block                                     |
+| alloc, growing the Region, 64 KiB or less  | writes the new page when it splits it, else none                                         |
+| alloc, 64 KiB or less, from a freed run    | as from a free list, and writes the run's next page when the run is longer than one page |
+| alloc, run of k pages, reusing a freed run | reads its first page, and writes page k + 1 when the freed run is longer                 |
+| alloc, run of k pages, fresh pages         | none                                                                                     |
+| free, 64 KiB or less                       | writes the block's page                                                                  |
+| free, run of k pages                       | writes its first page                                                                    |
 
-- **At most one page per operation** for blocks of 64 KiB or less. A block
-  is aligned to its own size, so it never spans two pages, and neither does
-  any split that produces it.
+- **At most two pages per operation.** A block of 64 KiB or less is aligned
+  to its own size, so it never spans two pages, and neither does any split
+  that produces it. Taking pages from a freed run writes one more page: the
+  first page of the run's rest.
 - **alloc** usually adds nothing: a caller writes a new block in the same
   message, which pays for its page anyway.
 - **free** writes a 4-byte link into the block, so it pays for the block's
   page, unless the message already wrote that page.
 - Besides the Region, every operation reads or writes the free-list heads
-  and counters in the `State`: a few arrays of 13 entries on the heap.
+  and counters in the `State`: a few arrays of 13 entries on the heap, and
+  the map of freed runs for runs.
 
 ### Instructions
 
@@ -179,10 +214,10 @@ operations of one size in one message. The benchmarks are in
 
 | Operation                     |  16 B |  91 B | 1 KiB |  64 KiB | 100 KiB |
 | :---------------------------- | ----: | ----: | ----: | ------: | ------: |
-| alloc, block on its free list | 1_210 | 1_290 | 2_410 |   1_210 |   1_967 |
-| alloc, splitting free pages   | 2_251 | 2_409 | 4_639 |   1_370 |   2_047 |
-| alloc, growing the Region     | 2_412 | 2_570 | 4_807 |   2_184 |   1_935 |
-| free                          | 1_247 | 1_407 | 3_647 | 161_167 | 321_823 |
+| alloc, block on its free list | 1_216 | 1_296 | 2_416 |   1_216 |   4_432 |
+| alloc, splitting free pages   | 2_260 | 2_418 | 4_648 |   1_456 |   2_222 |
+| alloc, growing the Region     | 2_421 | 2_579 | 4_817 |   2_279 |   1_870 |
+| free                          | 1_250 | 1_410 | 3_730 | 161_170 | 163_332 |
 
 - **Page charges are shared** by the operations of a cell that touch the
   same page. 1000 blocks of 16 B or 91 B lie on 1 or 2 pages, so page
@@ -196,16 +231,30 @@ operations of one size in one message. The benchmarks are in
   page charge; on the IC it costs 80_000 more per operation. pocket-ic
   15.0.0, which measured this table before, charges only about 1_000 per
   4 KiB page written and nothing for reads.
-- 100 KiB is a run of 2 pages: runs always take fresh pages, so every alloc
-  row grows the Region for it. 64 KiB is class 12: it takes a whole page and
-  never splits.
+- 100 KiB is a run of 2 pages. Its first row reuses 1000 freed runs of 2
+  pages; the split and grow rows have no freed runs, so they grow the Region.
+  64 KiB is class 12: it takes a whole page and never splits.
 - With a skewed size mix (mostly 16-byte blocks, a few of 57 to 187 bytes),
-  1000 allocations cost 1.26 M, 1.50 M and 1.42 M instructions on
+  1000 allocations cost 1.27 M, 1.50 M and 1.50 M instructions on
   allocators holding 1000, 10_000 and 100_000 blocks
   ([`bench/workload.bench.mo`](https://github.com/research-ag/buddy-alloc/blob/main/bench/workload.bench.mo)).
   The computation doesn't depend on how full the allocator is; the
   differences are most likely page charges, from how many pages the reused
   blocks lie on.
+
+Runs of 2 and of 16 pages, 100 operations in one message
+([`bench/runs.bench.mo`](https://github.com/research-ag/buddy-alloc/blob/main/bench/runs.bench.mo)),
+instructions per operation:
+
+| Operation                                  | 2 pages | 16 pages |
+| :----------------------------------------- | ------: | -------: |
+| free a run                                 | 162_691 |  164_294 |
+| alloc a run, reusing a freed one           |   4_157 |    4_157 |
+| alloc 64 KiB when only freed runs are left |  88_302 |  158_896 |
+
+Freeing a run writes only its first page, whatever its length. Taking single
+pages from freed runs writes the first page of each run's rest: every other
+time for runs of 2 pages, 15 times in 16 for runs of 16.
 
 Space: no per-block overhead. Rounding up to the class size wastes less than
 half a block, and a run wastes less than one page. In the churn test (the
@@ -223,8 +272,8 @@ The tests are in
 [`test/`](https://github.com/research-ag/buddy-alloc/tree/main/test):
 
 - `examples.test.mo`: the worked examples of the spec, with every free list
-  compared after each step; class boundaries; runs and the reuse of their
-  pages.
+  compared after each step; class boundaries; runs, the reuse of freed runs
+  by runs and by smaller requests.
 - `random.test.mo`: long random sequences through `Tracked`, in three
   scenarios (mixed sizes, small sizes, sizes at the class boundaries), with
   invariants checked every 500 operations and every block's bytes checked
@@ -240,6 +289,9 @@ The tests are in
   cycles.
 - `replica/upgrade.test.mo`: the state and the blocks' contents survive a
   canister upgrade.
+- `replica/migrate.test.mo`: a canister on version 0.0.1 (its code is in
+  `test/support/BuddyAllocV0.mo`) upgrades to this version with `upgrade` in
+  its migration function, as in [Upgrading from 0.0.1](#upgrading-from-001).
 - `readme.test.mo`: the code of this README.
 
 ## Formatting
