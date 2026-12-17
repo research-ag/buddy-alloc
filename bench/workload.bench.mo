@@ -8,13 +8,13 @@ import Bench "mo:bench-helper";
 import BuddyAlloc "../src";
 
 module {
-  // The allocator's first user, the UTXO set, allocates 16-byte tails and a
-  // few longer scripts: 16, 91, 57, 123 and 187 bytes, 2100 : 90 : 5 : 2 : 1
-  // times as often (appendix B of the design). This bench measures 1000
-  // operations of that mix on allocators that already hold 1000, 10_000 or
+  // A skewed mix, mostly small blocks and a few larger ones: 16, 91, 57, 123
+  // and 187 bytes, 2100 : 90 : 5 : 2 : 1 times as often. This bench measures
+  // 1000 operations of that mix on allocators that already hold 1000, 10_000 or
   // 100_000 such blocks and have churned, so the free lists hold blocks of
-  // every size. Allocation and freeing are constant time: the cost doesn't
-  // depend on how full the allocator is.
+  // every size. Allocation and freeing are constant time: the computation
+  // doesn't depend on how full the allocator is. The page charges depend on
+  // how many pages the reused blocks lie on.
   //
   // Every cell runs on an allocator of its own, prepared in `init`, outside
   // the measurement. The alloc and free rows change the allocator, so a
@@ -37,8 +37,8 @@ module {
   public func init() : Bench.V1 {
     let fills : [Nat] = [1000, 10_000, 100_000];
     let schema : Bench.Schema = {
-      name = "UTXO size mix";
-      description = "Instructions for 1000 operations on an allocator that holds n blocks of the UTXO-set size mix.";
+      name = "Skewed size mix";
+      description = "Instructions for 1000 operations on an allocator that holds n blocks of the skewed size mix.";
       rows = ["alloc", "free", "alloc, then free"];
       cols = fills.map<Nat, Text>(func n = n.toText() # " blocks");
     };

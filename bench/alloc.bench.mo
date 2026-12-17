@@ -22,10 +22,11 @@ module {
   //   splits a page down to the class; later ones mostly find the halves of
   //   earlier splits, so a 16-byte allocation needs about one split on
   //   average.
-  // - On the IC, the first write to a 4 KiB page of stable memory in a
-  //   message costs extra. `free` writes a block's first 4 bytes, and so
-  //   do the splits; blocks of 4 KiB and more each sit on pages of their
-  //   own.
+  // - A message pays for each 64 KiB page it reads or writes, once per
+  //   page, so a cell's page charges are shared by its operations on the
+  //   same page. `free` writes a block's first 4 bytes, and so do the
+  //   splits; a 64 KiB block and each page of a run sit on pages of their
+  //   own. pocket-ic doesn't charge the first read of a page in a message.
 
   let ops = 1000;
 

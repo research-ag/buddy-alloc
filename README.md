@@ -107,7 +107,11 @@ module BuddyAlloc {
 - **Freeing** pushes the whole class block onto its free list.
 - **Runs:** a request over 64 KiB always takes fresh pages at the end of the
   Region. A freed run's pages go onto the class-12 list one by one, where they
-  serve requests of 64 KiB or less.
+  serve requests of 64 KiB or less, but never another run. So allocating and
+  freeing runs grows the Region every time: 1000 rounds of allocating and
+  freeing 100 KiB leave a Region of 2000 pages (125 MiB) with nothing
+  allocated. The Region stops growing only when requests of 64 KiB or less
+  use up the freed pages, or at `maxPages`.
 - **No trimming:** a request uses its whole class block, for example 128 bytes
   for a 91-byte request. Giving the unused end back to smaller lists leaks
   under steady allocate/free traffic: the freed block comes back as pieces
@@ -138,35 +142,75 @@ a list of its allocated blocks, for example after an upgrade.
 
 ## Costs
 
-Measured with `mops bench` (moc 2.2.8, wasm-opt -O3, pocket-ic 15.0.0):
-instructions per operation, averaged over 1000 operations of one size. The
-benchmarks are in
+On the IC, memory access costs more than computation. A message pays 160_000
+instructions for each 64 KiB page of memory it writes and 80_000 for each
+page it only reads, once per page however often it touches it. Region and
+heap memory are charged alike. The allocator's own computation is 1_000 to
+2_500 instructions per call, so the pages an operation touches decide its
+cost.
+
+### Pages touched
+
+| Operation                                 | Region pages                                         |
+| :---------------------------------------- | :--------------------------------------------------- |
+| alloc, block on its free list             | reads the block's page (its free-list link)          |
+| alloc, splitting a larger free block      | reads and writes one page: the one holding the block |
+| alloc, growing the Region, 64 KiB or less | writes the new page when it splits it, else none     |
+| alloc, run of k pages                     | none (fresh pages)                                   |
+| free, 64 KiB or less                      | writes the block's page                              |
+| free, run of k pages                      | writes each of its k pages                           |
+
+- **At most one page per operation** for blocks of 64 KiB or less. A block
+  is aligned to its own size, so it never spans two pages, and neither does
+  any split that produces it.
+- **alloc** usually adds nothing: a caller writes a new block in the same
+  message, which pays for its page anyway.
+- **free** writes a 4-byte link into the block, so it pays for the block's
+  page, unless the message already wrote that page.
+- Besides the Region, every operation reads or writes the free-list heads
+  and counters in the `State`: a few arrays of 13 entries on the heap.
+
+### Instructions
+
+Measured with `mops bench` (mops 3.8.2, moc 2.2.8, wasm-opt -O3, pocket-ic
+16.1.0, on Linux): instructions per operation, averaged over 1000
+operations of one size in one message. The benchmarks are in
 [`bench/`](https://github.com/research-ag/buddy-alloc/tree/main/bench).
 
-| Operation                     |  16 B |  91 B | 1 KiB | 64 KiB | 100 KiB |
-| :---------------------------- | ----: | ----: | ----: | -----: | ------: |
-| alloc, block on its free list | 1_130 | 1_130 | 1_130 |  1_130 |   1_408 |
-| alloc, splitting free pages   | 1_854 | 1_857 | 1_903 |  1_130 |   1_408 |
-| alloc, growing the Region     | 1_856 | 1_859 | 1_912 |  1_625 |   1_376 |
-| free                          |   848 |   855 |   910 |  1_851 |   3_511 |
+| Operation                     |  16 B |  91 B | 1 KiB |  64 KiB | 100 KiB |
+| :---------------------------- | ----: | ----: | ----: | ------: | ------: |
+| alloc, block on its free list | 1_210 | 1_290 | 2_410 |   1_210 |   1_967 |
+| alloc, splitting free pages   | 2_251 | 2_409 | 4_639 |   1_370 |   2_047 |
+| alloc, growing the Region     | 2_412 | 2_570 | 4_807 |   2_184 |   1_935 |
+| free                          | 1_247 | 1_407 | 3_647 | 161_167 | 321_823 |
 
+- **Page charges are shared** by the operations of a cell that touch the
+  same page. 1000 blocks of 16 B or 91 B lie on 1 or 2 pages, so page
+  charges add at most about 320 instructions per operation. 1000 blocks of
+  1 KiB lie on 16 pages, which adds about 1_300 per read and 2_600 per
+  write. A 64 KiB block has a page of its own, and a 100 KiB run two.
+- **A single operation in a message** pays its page charge alone: add
+  160_000 to a free, as in the 64 KiB column.
+- **pocket-ic doesn't charge the first read** of a page in a message, only
+  later ones. The 64 KiB alloc row reads each page once, so it shows no
+  page charge; on the IC it costs 80_000 more per operation. pocket-ic
+  15.0.0, which measured this table before, charges only about 1_000 per
+  4 KiB page written and nothing for reads.
 - 100 KiB is a run of 2 pages: runs always take fresh pages, so every alloc
   row grows the Region for it. 64 KiB is class 12: it takes a whole page and
   never splits.
-- On the IC, the first write to a 4 KiB page of stable memory in a message
-  costs extra. A free writes the block's first 4 bytes, so freeing a block of
-  4 KiB or more always touches a page of its own, and freeing a run touches
-  each of its pages: freeing a 64 KiB block costs about 1_000 instructions
-  more than freeing a 16-byte one.
-- The cost doesn't depend on how full the allocator is: with the UTXO-set
-  size mix, 1000 allocations cost 1.03 M, 1.02 M and 1.02 M instructions on
+- With a skewed size mix (mostly 16-byte blocks, a few of 57 to 187 bytes),
+  1000 allocations cost 1.26 M, 1.50 M and 1.42 M instructions on
   allocators holding 1000, 10_000 and 100_000 blocks
   ([`bench/workload.bench.mo`](https://github.com/research-ag/buddy-alloc/blob/main/bench/workload.bench.mo)).
+  The computation doesn't depend on how full the allocator is; the
+  differences are most likely page charges, from how many pages the reused
+  blocks lie on.
 
 Space: no per-block overhead. Rounding up to the class size wastes less than
 half a block, and a run wastes less than one page. In the churn test (the
-UTXO-set size mix of the spec's appendix B, 100_000 blocks, then a million
-random allocations and frees), the Region doesn't grow and stays at about 89%
+same size mix, 100_000 blocks, then a million random allocations and
+frees), the Region doesn't grow and stays at about 89%
 utilization.
 
 ## Tests

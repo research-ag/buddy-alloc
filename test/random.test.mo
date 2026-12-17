@@ -9,8 +9,8 @@
 //
 // Three scenarios, each with a seed of its own, grow, churn and drain the
 // allocator, then free everything:
-// - mixed: mostly small (16 and 91 bytes, as in the UTXO set, and 1–400
-//   bytes), some from 1 KiB to 64 KiB, and a few runs over 64 KiB;
+// - mixed: mostly small (16 and 91 bytes, and 1–400 bytes), some from
+//   1 KiB to 64 KiB, and a few runs over 64 KiB;
 // - small: 1–64 bytes, so blocks are split deep and classes 0–2 churn;
 // - boundaries: one byte below, at and above every class size and every
 //   multiple of 64 KiB up to 3 pages.

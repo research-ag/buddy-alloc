@@ -4,8 +4,8 @@
 // trimming, each class reuses its own freed blocks, so the Region should
 // level off rather than keep growing (spec, section 8).
 //
-// Sizes are those of appendix B of the design: 16, 91, 57, 123 and 187
-// bytes, allocated 2100 : 90 : 5 : 2 : 1 times as often. Every live block is
+// Sizes are a skewed mix: 16, 91, 57, 123 and 187 bytes, allocated
+// 2100 : 90 : 5 : 2 : 1 times as often. Every live block is
 // equally likely to be freed.
 import Debug "mo:core/Debug";
 import List "mo:core/List";

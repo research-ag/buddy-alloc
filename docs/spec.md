@@ -75,7 +75,7 @@ The first parameter is named `self` so that calls can use dot notation
   - The caller reads and writes within the first `size` bytes of its block,
     at `offset(p)`.
   - A newly allocated block's contents are unspecified: it may hold old data
-    or free-list pointers. Only blocks cut from freshly grown pages are zero.
+    or free-list pointers, even when it was cut from a freshly grown page.
     The caller must write before it reads.
 
 ## 4. State
@@ -152,7 +152,9 @@ Notes:
 - **Runs never come from the free lists.** Nothing tracks which free pages
   are next to each other, so a run always takes fresh pages. A freed run's
   pages go onto the class-12 list one by one, where they serve requests of
-  64 KiB or less.
+  64 KiB or less. So a workload that keeps allocating and freeing runs grows
+  the Region by every run's pages, unless smaller requests use up the freed
+  pages.
 - **No trimming.** A request uses its whole class block; for example, a
   91-byte request takes a 128-byte block. Don't return the unused end of a
   block to smaller free lists. A block freed that way comes back in pieces
