@@ -84,6 +84,9 @@ module {
     self.state.free(p, size);
   };
 
+  /// `BuddyAlloc.coalesce`.
+  public func coalesce(self : Tracked) = self.state.coalesce();
+
   /// Checks all invariants; traps with a description on the first that fails.
   public func check(self : Tracked) {
     checkState(self.state, self.live.entries());

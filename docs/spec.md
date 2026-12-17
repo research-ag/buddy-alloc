@@ -229,8 +229,44 @@ wrong size, a double free and a free of an unknown pointer.
 
 ## 9. Not in this version
 
-- **Merging freed buddies.** It is planned for later, using a bitmap of one
-  bit per buddy pair and doubly linked free lists, and needs no change to the
-  block layout.
+- **Merging freed buddies on `free`.** It was planned for later, using a
+  bitmap of one bit per buddy pair and doubly linked free lists. Section 10
+  adds explicit merging instead.
 - **Shrinking the Region.** Regions can't shrink.
 - **Thread safety.** None is needed: canister messages run one at a time.
+
+## 10. Explicit merging: `coalesce` (added after 0.0.1)
+
+```motoko
+public func coalesce(self : State);
+```
+
+Merges every pair of free buddies. The block layout and `State` don't change.
+
+```
+coalesce():
+  for n in 0 ..< 12:
+    blocks = the pointers on class n's free list, sorted
+    empty class n's list
+    for b in blocks, from the highest:
+      if b is an upper half (b & 2^n ≠ 0) and b − 2^n is the next lower in blocks:
+        push(b − 2^n, n + 1); skip b − 2^n
+      else:
+        push(b, n)
+```
+
+Notes:
+
+- **Why not on `free`:** on the IC a message pays for every 64 KiB page it
+  writes. A `free` now writes one page, the block's own. Merging there would
+  also update the buddy's neighbors on its doubly linked list, on any pages,
+  and a bitmap. Few workloads gain space from merging: it helps when freed
+  small blocks would otherwise sit unused while larger requests grow the
+  Region. An explicit call puts that cost only on those workloads.
+- **Cascade:** classes are merged from 0 up, so blocks merged into class
+  n + 1 are merged again when class n + 1 is processed. Class 12 blocks are
+  pages and don't merge: runs never come from the free lists.
+- **Order:** afterwards each free list is in address order, so later
+  allocations from it take neighboring blocks.
+- **Cost:** it reads every free block below class 12 and writes each one it
+  pushes, and its heap array holds one class's free blocks at a time.

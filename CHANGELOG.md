@@ -2,6 +2,10 @@
 
 The shape of `BuddyAlloc.State`, which a canister stores, is part of the interface. A change to it is listed as **Breaking (stored state)**.
 
+## Unreleased
+
+- `coalesce`: merges free buddies on request, class by class, so freed small blocks can serve larger requests. `free` still doesn't merge. No change to the stored state. Also in `Tracked`.
+
 ## 0.0.1
 
 - First version, as specified in `docs/spec.md`.

@@ -12,7 +12,7 @@
 ///   only the caller's bytes.
 /// - **Requests over 64 KiB** get a run of whole pages at the end of the
 ///   Region.
-/// - **No merging** of freed blocks in this version.
+/// - **No merging on `free`.** `coalesce` merges free buddies on request.
 ///
 /// ```motoko
 /// import BuddyAlloc "mo:buddy-alloc";
@@ -162,6 +162,53 @@ module {
     freeBlocks = self.freeBlocks.toArray();
     liveBlocks = self.liveBlocks.toArray();
     liveRunPages = self.liveRunPages;
+  };
+
+  /// Merges free buddies: wherever both halves of a block of class n + 1
+  /// are free, they become one free block of class n + 1, for classes 0 to
+  /// 11 in turn, so merges cascade up to whole pages. Allocated blocks don't
+  /// move, and the Region doesn't shrink.
+  ///
+  /// `free` doesn't merge. Call this when freed small blocks should serve
+  /// larger requests, for example after many small blocks were freed and
+  /// larger ones come next. Afterwards, each free list is in address order.
+  ///
+  /// It reads every free block below class 12 and writes most of them, and
+  /// sorts each class's free blocks in a heap array: its cost grows with the
+  /// number of free blocks, not with the allocated ones.
+  public func coalesce(self : State) {
+    var n = 0;
+    while (n < pageClass) {
+      let count = self.freeBlocks[n];
+      if (count >= 2) {
+        let blocks = VarArray.repeat<Ptr>(nil, count);
+        var p = self.heads[n];
+        var i = 0;
+        while (i < count) {
+          blocks[i] := p;
+          p := self.region.loadNat32(offset(p));
+          i += 1;
+        };
+        blocks.sortInPlace(Nat32.compare);
+        // Rebuild from the top, so the list ends up in address order. An
+        // upper half whose lower half is free joins it in class n + 1.
+        let size : Nat32 = (1 : Nat32) << n.toNat32();
+        self.heads[n] := nil;
+        self.freeBlocks[n] := 0;
+        var j = count;
+        while (j > 0) {
+          j -= 1;
+          let b = blocks[j];
+          if (j > 0 and b & size != 0 and blocks[j - 1] == b - size) {
+            j -= 1;
+            push(self, b - size, n + 1);
+          } else {
+            push(self, b, n);
+          };
+        };
+      };
+      n += 1;
+    };
   };
 
   // Sizes
