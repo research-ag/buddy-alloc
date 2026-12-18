@@ -245,14 +245,16 @@ class Alloc:
         pages = self.R >> self.P
         if pages + k > self.max_pages:
             raise Fail("past maxPages")
+        # The bitmap Region first: a failure of the block Region below
+        # leaves its new pages, which stay zero.
+        groups = (self.R + (k << self.P) + (1 << G) - 1) >> G
+        need = INDEX_PAGES + (groups + RECS_PER_PAGE - 1) // RECS_PER_PAGE
+        while len(self.bitmap) < need * WORDS_PER_PAGE:
+            self.bitmap += [0] * WORDS_PER_PAGE
         if self.max_region_pages is not None and pages + k > self.max_region_pages:
             raise Fail("Region.grow failed")
         old = self.R
         self.R += k << self.P
-        groups = (self.R + (1 << G) - 1) >> G
-        need = INDEX_PAGES + (groups + RECS_PER_PAGE - 1) // RECS_PER_PAGE
-        while len(self.bitmap) < need * WORDS_PER_PAGE:
-            self.bitmap += [0] * WORDS_PER_PAGE
         return old
 
     # -- interface ------------------------------------------------------------
@@ -392,6 +394,9 @@ def check(a, live):
     for page in range(INDEX_PAGES, len(a.bitmap) // WORDS_PER_PAGE):
         end = (page + 1) * WORDS_PER_PAGE
         assert not any(a.bitmap[end - WORDS_PER_PAGE % REC_WORDS : end]), page
+    # Nothing after the last group's record: no record of a group past the
+    # end, and pages left by a failed grow are zero.
+    assert not any(a.bitmap[a.rec_word(groups, 0) :]), "bits past the last record"
     # The top index: leaf blocks in use, nothing past them, then l1 and l2.
     nb = (groups + 63) // 64
     for b in range(nb):
@@ -488,6 +493,23 @@ def limits_test():
     y = a.alloc(16)  # 1 more page fits
     live[y] = 16
     check(a, live)
+
+    # The bitmap Region grows first. When the block Region then can't grow,
+    # the bitmap Region keeps its new record page, zero, and nothing else
+    # changes. The next grow uses that page.
+    a = Alloc(4)
+    a.max_region_pages = 0
+    try:
+        a.alloc(16)
+        raise AssertionError("expected a failure")
+    except Fail:
+        pass
+    assert a.R == 0 and len(a.bitmap) == (INDEX_PAGES + 1) * WORDS_PER_PAGE
+    check(a, {})
+    a.max_region_pages = None
+    assert a.alloc(16) == 0
+    assert len(a.bitmap) == (INDEX_PAGES + 1) * WORDS_PER_PAGE
+    check(a, {0: 16})
 
 
 def large_test():

@@ -31,9 +31,11 @@ blocks directly from the allocated ones (`python3 docs/bitmap-model.py`).
 - **Smallest class, then lowest offset.** `alloc` takes a free block of the
   smallest class that fits, and among those the one at the lowest offset.
 - **Local.** An `alloc` of 64 KiB or less touches two 64 KiB pages of the
-  bitmap Region: the index's first page and the record of the group it is
-  cut from. A `free` touches the record of its group, and the index's first
-  page too when it changes the index. Runs touch a few more (section 5).
+  bitmap Region when it is cut from one of the first 12,224 groups: the
+  index's first page and the group's record. From a later group it touches
+  a third, the index page with that group's leaf word. A `free` touches the
+  record of its group, and the index too when it changes it. Runs touch a
+  few more (section 5).
   Nothing touches a page of the block Region, and the heap holds only the
   `State` record.
 
@@ -103,6 +105,9 @@ The functions behave as on `initial-package-var-size`, with these changes:
   must write before it reads.
 - **`classes()`** is no longer needed: free blocks can be of any class from
   0 to 31.
+- **A failed `allocChecked`** returns `null` and leaves the blocks, the
+  bits and the counters unchanged, as before. The bitmap Region may keep
+  pages it grew by first (section 4.4).
 - **Wrong frees** stay undefined behavior: freeing with a wrong size, twice,
   or a pointer that was never allocated. They corrupt the bitmaps instead of
   a free list. The debug check of section 7 catches them in tests.
@@ -228,10 +233,16 @@ and it holds the free bits of classes G and up. It has three parts:
 
 - **Block Region:** it grows in pages, as in 0.0.1. Its groups are
   `ceil(units / 2^G)`. The last group may be partial.
-- **Bitmap Region:** it has `17 + ceil(groups / 15)` pages: the index from
-  creation on, then the records. Grow it before the block Region, so that a
-  failure leaves the block Region unchanged. Fresh pages are zero, which is
-  the right state: nothing in them is free yet.
+- **Bitmap Region:** it has at least `17 + ceil(groups / 15)` pages: the
+  index from creation on, then the records. Grow it before the block
+  Region, so that a failure leaves the block Region unchanged: a group must
+  never exist without its record. Fresh pages are zero, which is the right
+  state: nothing in them is free yet.
+- **A failed grow** leaves the block Region, the bits and the counters as
+  they were. If the bitmap Region grew and the block Region then can't, the
+  bitmap Region keeps its new pages, since Regions can't shrink. They stay
+  zero, and they are the pages that the next grow of the block Region
+  needs. `stats().bitmapPages` counts them.
 - **Past the end:** bits of units past the end of the block Region stay
   zero. `freeBlock` checks that a buddy lies inside the Region before it
   reads its bit.
@@ -307,7 +318,7 @@ clearFree(c, x):
   i = (x mod 2^G) >> c
   for each level ℓ of class c, from 0 up to its top field:
     clear bit i
-    if the bits that share its word are not all zero: return
+    if the bits of the level-ℓ field that share its word are not all zero: return
     i = i >> 6
   clearTop(c, g)                    // the top field is zero now
 
@@ -372,8 +383,10 @@ with 16-byte units, in Regions of up to 12,224 groups:
   on index pages 1 to 16, so an operation can touch one or two of those
   too. On a sequence with 8-byte units that grew to 41,504 groups, the model
   counted at most 3 pages for a small `free`, 3 for a run's `alloc` and 5
-  for a run's `free`. Small `alloc`s stayed at 2, because the lowest offset
-  keeps them in the low groups.
+  for a run's `free`. Small `alloc`s stayed at 2 there, because that
+  sequence always had free small blocks in the low groups. That isn't
+  guaranteed: when the first 12,224 groups have no free block that fits, a
+  small `alloc` from a later group touches 3 pages.
 - **Once per message:** a message pays for each page once, however many
   operations it runs. Index page 0 is shared by all of them.
 - **Heap:** only the `State` record with `nonEmpty` and the counters. Every
@@ -467,7 +480,8 @@ After every operation:
    end of every page of records and the index words past the last group are
    zero.
 6. The Region has at most `maxPages` pages, and the bitmap Region has the
-   index's 17 pages and a record for every group.
+   index's 17 pages and a record for every group. Pages past those, left by
+   a failed grow, are zero.
 7. The `stats()` counters match the free bits and the allocated blocks.
 
 The debug variant (`Tracked`) keeps the allocated blocks, as before, and
@@ -497,7 +511,8 @@ long tests.
   from one size to another, which 0.0.1 can't serve from its free lists.
 - **Limits:** `allocChecked` when the block Region can't grow, when the
   bitmap Region can't grow, and past `maxPages`. A failed grow changes
-  nothing.
+  nothing but the size of the bitmap Region, and only when the block
+  Region is the one that can't grow.
 - **A large Region:** more than 12,224 groups, so that the leaf words on
   index pages 1 to 16 are used, with merges up to classes far above G. With
   8-byte units that is 1.5 GiB of blocks.
@@ -515,7 +530,8 @@ long tests.
 bitmap of one bit per buddy pair and doubly linked free lists. Pages are 64
 KiB Wasm pages, of stable memory or of the heap; k is the number of merges.
 The counts leave out each version's `State` on the heap, which every
-operation touches.
+operation touches. This spec's counts are for blocks in the first 12,224
+groups; a block in a later group can add a page.
 
 |                                | 0.0.1            | Pair bits and lists       | This spec                                    |
 | ------------------------------ | ---------------- | ------------------------- | -------------------------------------------- |
@@ -543,8 +559,8 @@ operation touches.
 - **`free`:** in 0.0.1 it writes the block's page. Here it writes a record
   instead, plus index page 0 when the free changes the index: in about two
   thirds of frees under steady churn.
-- **Regions past 12,224 groups** can touch a page more, for leaf words on
-  index pages 1 to 16 (section 5).
+- **Blocks past the first 12,224 groups** can touch a page more, for their
+  leaf words on index pages 1 to 16 (section 5).
 
 This spec is therefore not better on every count: it uses more space, an
 allocation and its first write touch two more pages, a `free` often touches
@@ -559,9 +575,13 @@ one more, and its instructions are not measured yet. It doesn't replace
   2. Walk every free list and call `freeBlock(c, p)` for each block on it.
      Pages of freed runs are on the page-class list and are freed the same
      way.
-  3. Drop the old heads.
+  3. Copy `liveBlocks` and `liveRunPages` from the old state. The free
+     lists can't give them, and `free` of a block allocated before the
+     migration needs them.
+  4. Drop the old heads.
 
   Each block touches one record, and blocks merge as they are added.
+  `setFree` counts the free blocks into `freeBlocks`.
 
 - **A cheap double-free check.** Before freeing (c, x), `free` could trap if
   the block's own bit or that of any block containing it is set. For
