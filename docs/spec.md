@@ -229,8 +229,10 @@ wrong size, a double free and a free of an unknown pointer.
 
 ## 9. Not in this version
 
-- **Merging freed buddies.** It is planned for later, using a bitmap of one
-  bit per buddy pair and doubly linked free lists, and needs no change to the
-  block layout.
+- **Merging freed buddies.** It is planned for later.
+  [bitmap-spec.md](bitmap-spec.md) specifies it with bitmaps and no free
+  lists. That replaces the earlier plan of a bitmap of one bit per buddy pair
+  and doubly linked free lists, whose unlinking writes to list neighbors
+  anywhere in the Region.
 - **Shrinking the Region.** Regions can't shrink.
 - **Thread safety.** None is needed: canister messages run one at a time.
