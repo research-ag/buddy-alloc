@@ -548,6 +548,57 @@ def large_test():
     assert a.free_set() == canonical(a, {})
 
 
+def page_bound():
+    """The most bitmap pages a small alloc and a small free can touch, over
+    every group and class of the largest Region: index page 0, the index
+    pages with the leaf words of the block's group and of the halves or
+    buddies it splits off or merges with, and one record."""
+
+    def page(g):
+        return leaf_word(0, g // 64) // WORDS_PER_PAGE
+
+    def fits(g, d):  # block (d, g << G) ends before the Region's last group
+        return g + (1 << (d - G)) < MAX_GROUPS
+
+    most_alloc = most_free = 0
+    for d in range(G, CLASSES):
+        n = d - G
+        # alloc: block (d, g << G) split down to class 0
+        for g in range(0, MAX_GROUPS, 1 << n):
+            if fits(g, d):
+                pages = {0, page(g)} | {page(g + (1 << j)) for j in range(n)}
+                most_alloc = max(most_alloc, len(pages) + 1)
+        # free: a block in group g merges up to class d, then reads the
+        # buddy of class d. Groups that share a leaf word give the same
+        # pages, so the first group of each 64 is enough.
+        for g in range(0, MAX_GROUPS, 64):
+            top = g >> n << n
+            if not fits(top, d):
+                continue
+            pages = {0, page(g), page(top)}
+            pages |= {page(((g >> j) ^ 1) << j) for j in range(n)}
+            if d < MAX_CLASS and fits(top ^ (1 << n), d):
+                pages.add(page(top ^ (1 << n)))
+            most_free = max(most_free, len(pages) + 1)
+    return most_alloc, most_free
+
+
+def large_pages_test():
+    """Pages touched past 12,224 groups (spec section 5). With 16-byte units,
+    8 GiB freed is a class-29 block at 0. A small block cut from it splits off
+    a class-28 half in group 16,384, whose leaf word is on index page 1."""
+    a = Alloc(4)
+    x = a.alloc(1 << 33)
+    a.free(x, 1 << 33)
+    x = a.alloc(16)
+    assert sorted(a.touched) == [0, 1, INDEX_PAGES], sorted(a.touched)
+    check(a, {x: 16})
+    a.free(x, 16)
+    assert sorted(a.touched) == [0, 1, INDEX_PAGES], sorted(a.touched)
+    check(a, {})
+    assert page_bound() == (5, 6), page_bound()
+
+
 def examples_test():
     """The worked examples of the spec, section 6: 16-byte units, offsets in
     bytes. Each step lists the free blocks after it as (bytes, offset)."""
@@ -595,3 +646,5 @@ if __name__ == "__main__":
     print("long run: ok")
     large_test()
     print("leaf past index page 0: ok")
+    large_pages_test()
+    print("pages past index page 0: ok")

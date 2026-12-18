@@ -30,12 +30,14 @@ blocks directly from the allocated ones (`python3 docs/bitmap-model.py`).
   holds only the caller's bytes, whether it is allocated or free.
 - **Smallest class, then lowest offset.** `alloc` takes a free block of the
   smallest class that fits, and among those the one at the lowest offset.
-- **Local.** An `alloc` of 64 KiB or less touches two 64 KiB pages of the
-  bitmap Region when it is cut from one of the first 12,224 groups: the
-  index's first page and the group's record. From a later group it touches
-  a third, the index page with that group's leaf word. A `free` touches the
-  record of its group, and the index too when it changes it. Runs touch a
-  few more (section 5).
+- **Local.** In a Region of up to 12,224 groups (2.98 GiB with 16-byte
+  units), an `alloc` of 64 KiB or less touches two 64 KiB pages of the
+  bitmap Region: the index's first page and the record of the group it is
+  cut from. A `free` touches the record of its group, and the index too
+  when it changes it. Runs touch a few more. In a larger Region, an
+  operation also touches the index pages with the leaf words of the groups
+  it splits into or merges across: up to 5 pages for a small `alloc` and 6
+  for a small `free` (section 5).
   Nothing touches a page of the block Region, and the heap holds only the
   `State` record.
 
@@ -380,13 +382,24 @@ with 16-byte units, in Regions of up to 12,224 groups:
   of frees. It is rare when many blocks are free: 0.1% of the frees that
   freed all 200,000 blocks of the UTXO mix.
 - **Larger Regions:** past 12,224 groups, the leaf words of later groups are
-  on index pages 1 to 16, so an operation can touch one or two of those
-  too. On a sequence with 8-byte units that grew to 41,504 groups, the model
-  counted at most 3 pages for a small `free`, 3 for a run's `alloc` and 5
-  for a run's `free`. Small `alloc`s stayed at 2 there, because that
-  sequence always had free small blocks in the low groups. That isn't
-  guaranteed: when the first 12,224 groups have no free block that fits, a
-  small `alloc` from a later group touches 3 pages.
+  on index pages 1 to 16. An operation touches the index page with the leaf
+  word of each group it reads or changes there: its block's group, and in a
+  split or a merge, the groups of the halves and buddies of class G and up.
+  Those lie up to 2^16 groups away, so they can be on several index pages.
+  Over every group and class of the largest Region, a small `alloc` touches
+  at most 5 pages and a small `free` at most 6:
+  - With 16-byte units, allocating 8 GiB and freeing it leaves a class-29
+    block at offset 0. `alloc(16)` then splits off a class-28 half in group
+    16,384, whose leaf word is on index page 1. It touches pages 0, 1 and
+    17, and so does its `free`.
+  - Splitting a class-31 block at offset 0 down to class 0 touches index
+    pages 0, 1, 2 and 4, and a record: 5 pages.
+  - Freeing a small block in the last group of a class-31 block, when the
+    rest of that block is free, merges up to class 31 across index pages 0,
+    4, 6, 7 and 8, and touches its record: 6 pages.
+  - On a random sequence with 8-byte units that grew to 41,504 groups, the
+    model counted at most 3 pages for a small `free`, 3 for a run's `alloc`
+    and 5 for a run's `free`.
 - **Once per message:** a message pays for each page once, however many
   operations it runs. Index page 0 is shared by all of them.
 - **Heap:** only the `State` record with `nonEmpty` and the counters. Every
@@ -516,6 +529,10 @@ long tests.
 - **A large Region:** more than 12,224 groups, so that the leaf words on
   index pages 1 to 16 are used, with merges up to classes far above G. With
   8-byte units that is 1.5 GiB of blocks.
+- **Pages in a large Region:** the 8 GiB example of section 5 touches pages
+  0, 1 and 17. Computed from the positions of the leaf words over every
+  group and class, a small `alloc` touches at most 5 pages and a small
+  `free` at most 6.
 - **Upgrade:** the state, the bitmaps and the block contents survive a
   canister upgrade.
 - **Benchmarks:**
@@ -530,8 +547,9 @@ long tests.
 bitmap of one bit per buddy pair and doubly linked free lists. Pages are 64
 KiB Wasm pages, of stable memory or of the heap; k is the number of merges.
 The counts leave out each version's `State` on the heap, which every
-operation touches. This spec's counts are for blocks in the first 12,224
-groups; a block in a later group can add a page.
+operation touches. This spec's counts are for Regions of up to 12,224
+groups. A larger Region adds up to 3 pages to a small `alloc` and up to 4 to
+a small `free` (section 5).
 
 |                                | 0.0.1            | Pair bits and lists       | This spec                                    |
 | ------------------------------ | ---------------- | ------------------------- | -------------------------------------------- |
@@ -559,8 +577,9 @@ groups; a block in a later group can add a page.
 - **`free`:** in 0.0.1 it writes the block's page. Here it writes a record
   instead, plus index page 0 when the free changes the index: in about two
   thirds of frees under steady churn.
-- **Blocks past the first 12,224 groups** can touch a page more, for their
-  leaf words on index pages 1 to 16 (section 5).
+- **Regions past 12,224 groups** touch more pages: the leaf words of the
+  groups that an operation splits into or merges across can be on index
+  pages 1 to 16 (section 5).
 
 This spec is therefore not better on every count: it uses more space, an
 allocation and its first write touch two more pages, a `free` often touches
