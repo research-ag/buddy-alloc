@@ -30,8 +30,9 @@ blocks directly from the allocated ones (`python3 docs/bitmap-model.py`).
 - **Smallest class, then lowest offset.** `alloc` takes a free block of the
   smallest class that fits, and among those the one at the lowest offset.
 - **Local.** An `alloc` or a `free` touches one 64 KiB page of the bitmap
-  Region (up to two to free a run), plus the heap index. It touches no page
-  of the block Region.
+  Region (up to two to free a run) and no page of the block Region. Every
+  `alloc`, and a `free` that changes the heap index, also touch up to three
+  heap pages of the index (section 5).
 
 ## 2. Constants
 
@@ -337,20 +338,37 @@ Notes:
   their neighbors in any order. The result is the same: the largest aligned
   blocks of the free space.
 
-**Pages of the bitmap Region touched per operation**, counted by the model
-on random sequences with units of 8 and 16 bytes:
+**Pages touched per operation.** Heap pages are charged like pages of
+stable memory, so the top index counts too. The model counted both on
+random sequences with units of 8 and 16 bytes, and on the UTXO size mix
+with 16-byte units:
 
-| Operation                          | Pages | Why                                                    |
-| ---------------------------------- | ----- | ------------------------------------------------------ |
-| `alloc`, a block of 64 KiB or less | 1     | The record of the group it is cut from                 |
-| `free`, a block of 64 KiB or less  | 1     | The record of its group; merging above G uses the heap |
-| `alloc`, a run                     | 0–1   | 0 when it takes whole groups, which are on the heap    |
-| `free`, a run                      | 0–2   | The records of its first and last groups, if partial   |
+| Operation                          | Bitmap pages | Parts of the top index                                                      |
+| ---------------------------------- | ------------ | --------------------------------------------------------------------------- |
+| `alloc`, a block of 64 KiB or less | 1            | Always all three: `find` reads a word of `l2`, of `l1` and of the leaf      |
+| `free`, a block of 64 KiB or less  | 1            | The leaf in 67–70% of frees under churn, `l1` and `l2` in up to 27% and 15% |
+| `alloc`, a run                     | 0–1          | All three when it is cut from a free block; none when it takes fresh pages  |
+| `free`, a run                      | 0–2          | Always the leaf, `l1` and `l2` in up to 56% and 23%                         |
 
-- **Heap:** every operation also reads and writes the top index. It is
-  small: for the UTXO set's 1.21 GB Region, the leaf is 18.5 KB, next to the
-  fixed 16 KiB of `l1`. So it is paid for once per message rather than once
-  per operation.
+- **Bitmap pages:** the record of the group a block is in or cut from.
+  Merging above G changes only the heap. A run touches no record when it
+  covers whole groups, and the records of its first and last groups when
+  they are partial.
+- **When `free` changes the index:** when the group gains its first free
+  block of a class, or loses its last one to a merge. That is frequent when
+  few blocks are free, as under steady churn, where the next `alloc` often
+  takes the block again. It is rare when many blocks are free: 0.1% of the
+  frees that freed all 200,000 blocks of the UTXO mix.
+- **Heap pages:** an operation reads or writes one word of each part it
+  touches, so it touches at most three heap pages, or more when a run's
+  leaf words lie on several pages. The garbage collector decides where the
+  three arrays are, so parts may share a page. The index is small: for the
+  UTXO set's 1.21 GB Region, the leaf is 18.5 KB, `l1` 16 KiB and `l2` 256
+  bytes. A message pays for each page once, however many operations it
+  runs.
+- **Not counted:** the `State` record with `nonEmpty` and the counters.
+  Every version, 0.0.1 included, keeps its state on the heap and touches it
+  on every operation.
 - **Block Region:** no page, beyond what the caller touches.
 
 **Space:**
@@ -477,18 +495,20 @@ long tests.
 
 0.0.1 never merges. [spec.md](spec.md) section 9 planned merging with a
 bitmap of one bit per buddy pair and doubly linked free lists. Pages are 64
-KiB Wasm pages; k is the number of merges.
+KiB Wasm pages, of stable memory or of the heap; k is the number of merges.
+The counts leave out each version's `State` on the heap, which every
+operation touches.
 
-|                                | 0.0.1            | Pair bits and lists       | This spec                              |
-| ------------------------------ | ---------------- | ------------------------- | -------------------------------------- |
-| Merging                        | no               | on `free`                 | on `free`                              |
-| Pages for `free`               | 1                | up to 2k + 3              | 1                                      |
-| Pages for `alloc`              | 1, the block's   | 3, plus 1 per split       | 1, plus the heap index                 |
-| Pages to free a run of k pages | k                | at least k                | at most 2                              |
-| Runs reuse freed pages         | no               | no                        | yes                                    |
-| Extra space, 16-byte units     | none             | 0.78% and a second Region | 1.67%, a second Region, the heap index |
-| Data in free blocks            | a 4-byte link    | two 4-byte links          | none                                   |
-| Order                          | last freed first | last freed first          | smallest class, lowest offset          |
+|                                | 0.0.1            | Pair bits and lists       | This spec                                    |
+| ------------------------------ | ---------------- | ------------------------- | -------------------------------------------- |
+| Merging                        | no               | on `free`                 | on `free`                                    |
+| Pages for `free`               | 1                | up to 2k + 3              | 1, plus up to 3 of the index when it changes |
+| Pages for `alloc`              | 1, the block's   | 3, plus 1 per split       | 1, plus up to 3 of the index                 |
+| Pages to free a run of k pages | k                | at least k                | at most 2, plus up to 3 of the index         |
+| Runs reuse freed pages         | no               | no                        | yes                                          |
+| Extra space, 16-byte units     | none             | 0.78% and a second Region | 1.67%, a second Region, the heap index       |
+| Data in free blocks            | a 4-byte link    | two 4-byte links          | none                                         |
+| Order                          | last freed first | last freed first          | smallest class, lowest offset                |
 
 - **The pair bits can't find free blocks.** A pair bit only says whether
   exactly one of two buddies is free. The lists find the blocks, and
@@ -499,13 +519,18 @@ KiB Wasm pages; k is the number of merges.
   twice the space of the pair bits.
 - **`alloc` and the caller's write:** in 0.0.1, `alloc` touches the
   block's page, which the caller writes right after anyway. Here `alloc`
-  touches a bitmap page, so an allocation and its first write touch two
+  touches a bitmap page and reads the index, so an allocation and its
+  first write touch the block's page, a bitmap page and up to three heap
   pages.
+- **`free`:** in 0.0.1 it writes the block's page. Here it writes a bitmap
+  page instead, plus the index when the group gains or loses a class: in
+  about two thirds of frees under steady churn.
 
 This spec is therefore not better on every count: it uses more space, an
-allocation and its first write touch one more page, and its instructions
-are not measured yet. It doesn't replace [spec.md](spec.md). It replaces
-the merging plan in its section 9.
+allocation and its first write touch up to four more pages, a `free` often
+touches more pages too, and its instructions are not measured yet. It
+doesn't replace [spec.md](spec.md). It replaces the merging plan in its
+section 9.
 
 ## 10. Not in this spec
 

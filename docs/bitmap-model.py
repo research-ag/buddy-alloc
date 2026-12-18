@@ -68,6 +68,10 @@ class Alloc:
         self.live_blocks = [0] * (self.P + 1)
         self.live_run_pages = 0
         self.touched = set()  # bitmap Region pages touched by the current op
+        # Parts of the heap index touched by the current op: "l2", "l1", and
+        # ("leaf", n) for the leaf's n-th 64 KiB of words. Where the heap puts
+        # the arrays is up to the garbage collector.
+        self.index = set()
         self.max_region_pages = None  # to model Region.grow failing
 
     # -- bitmap words -------------------------------------------------------
@@ -101,17 +105,25 @@ class Alloc:
 
     # -- the top index (heap) -------------------------------------------------
 
+    def leaf_word(self, c, b):
+        w = 32 * b + c
+        self.index.add(("leaf", w // WORDS_PER_PAGE))
+        return w
+
     def set_top(self, c, g):
         b, j = divmod(g, 64)
-        was = self.leaf[32 * b + c]
-        self.leaf[32 * b + c] = was | (1 << j)
+        w = self.leaf_word(c, b)
+        was = self.leaf[w]
+        self.leaf[w] = was | (1 << j)
         if was:
             return
         i, k = divmod(b, 64)
+        self.index.add("l1")
         was = self.l1[64 * c + i]
         self.l1[64 * c + i] = was | (1 << k)
         if was:
             return
+        self.index.add("l2")
         was = self.l2[c]
         self.l2[c] = was | (1 << i)
         if not was:
@@ -119,15 +131,18 @@ class Alloc:
 
     def clear_top(self, c, g):
         b, j = divmod(g, 64)
-        v = self.leaf[32 * b + c] & ~(1 << j)
-        self.leaf[32 * b + c] = v
+        w = self.leaf_word(c, b)
+        v = self.leaf[w] & ~(1 << j)
+        self.leaf[w] = v
         if v:
             return
         i, k = divmod(b, 64)
+        self.index.add("l1")
         v = self.l1[64 * c + i] & ~(1 << k)
         self.l1[64 * c + i] = v
         if v:
             return
+        self.index.add("l2")
         v = self.l2[c] & ~(1 << i)
         self.l2[c] = v
         if not v:
@@ -135,7 +150,7 @@ class Alloc:
 
     def top_bit(self, c, g):
         b, j = divmod(g, 64)
-        return (self.leaf[32 * b + c] >> j) & 1
+        return (self.leaf[self.leaf_word(c, b)] >> j) & 1
 
     # -- free bits ----------------------------------------------------------
 
@@ -180,9 +195,10 @@ class Alloc:
 
     def find(self, c):
         """The free block of class c with the lowest offset."""
+        self.index.update(("l2", "l1"))
         i = ctz(self.l2[c])
         b = 64 * i + ctz(self.l1[64 * c + i])
-        g = 64 * b + ctz(self.leaf[32 * b + c])
+        g = 64 * b + ctz(self.leaf[self.leaf_word(c, b)])
         if c >= G:
             return g << G
         top = levels(c) - 1
@@ -241,7 +257,7 @@ class Alloc:
         return self.P + ceil_log2(k), k
 
     def alloc(self, size):
-        self.touched = set()
+        self.touched, self.index = set(), set()
         c, k = self.request(size)
         m = self.mask >> c
         if not m:
@@ -264,7 +280,7 @@ class Alloc:
         return x
 
     def free(self, x, size):
-        self.touched = set()
+        self.touched, self.index = set(), set()
         c, k = self.request(size)
         if k:
             self.free_range(x, x + (k << self.P))
