@@ -2,7 +2,8 @@
 
 This document specifies a version of `BuddyAlloc` that merges freed buddies
 and keeps no free lists. Free blocks are recorded in bitmaps outside the
-blocks, in a Region of their own, and a small index on the heap finds them.
+blocks, in a Region of their own, which starts with a small index that finds
+them.
 
 It builds on [spec.md](spec.md), which specifies version 0.0.1, and on the
 unit chosen at creation from the branch `initial-package-var-size` (pull
@@ -16,7 +17,7 @@ blocks directly from the allocated ones (`python3 docs/bitmap-model.py`).
 ## 1. Overview
 
 - **One Region for the blocks**, as in 0.0.1. A second Region holds the
-  bitmaps.
+  index and the bitmaps.
 - **Classes all the way up.** A block of class c has 2^c units, from one
   unit to 2^31 units, and is aligned to its own size. A 64 KiB page is just
   one of the classes. A request over 64 KiB is a run of whole pages, cut from
@@ -29,10 +30,12 @@ blocks directly from the allocated ones (`python3 docs/bitmap-model.py`).
   holds only the caller's bytes, whether it is allocated or free.
 - **Smallest class, then lowest offset.** `alloc` takes a free block of the
   smallest class that fits, and among those the one at the lowest offset.
-- **Local.** An `alloc` or a `free` touches one 64 KiB page of the bitmap
-  Region (up to two to free a run) and no page of the block Region. Every
-  `alloc`, and a `free` that changes the heap index, also touch up to three
-  heap pages of the index (section 5).
+- **Local.** An `alloc` of 64 KiB or less touches two 64 KiB pages of the
+  bitmap Region: the index's first page and the record of the group it is
+  cut from. A `free` touches the record of its group, and the index's first
+  page too when it changes the index. Runs touch a few more (section 5).
+  Nothing touches a page of the block Region, and the heap holds only the
+  `State` record.
 
 ## 2. Constants
 
@@ -42,8 +45,9 @@ blocks directly from the allocated ones (`python3 docs/bitmap-model.py`).
 | class c                 | c = 0 … 31                | A block of `2^c` units, starting at a multiple of `2^c` units         |
 | page class P            | `16 − s`                  | A 64 KiB page: class 12 with 16-byte units. The Region grows in pages |
 | group                   | class G = 14              | `2^14` units: 256 KiB with 16-byte units. One bitmap record per group |
+| index                   | 17 pages                  | Pages 0–16 of the bitmap Region (section 4.3)                         |
 | record                  | 521 words, 4,168 bytes    | The bitmaps of one group (section 4.2)                                |
-| records per bitmap page | 15                        | 62,520 bytes of each 64 KiB page                                      |
+| records per bitmap page | 15                        | 62,520 bytes of each 64 KiB page, from page 17                        |
 | `Ptr`                   | `Nat32`                   | Offset in units                                                       |
 | max Region size         | `2^32` units, less a page | `maxPages = 2^(16+s) − 1`, as on `initial-package-var-size`           |
 
@@ -60,7 +64,7 @@ blocks directly from the allocated ones (`python3 docs/bitmap-model.py`).
   fills a page exactly. With G = 14, 15 records fit in a page and leave 4.6%
   of it unused. With G = 17, a record is just over half a page, so only one
   fits; with G = 18, none does. Smaller groups leave less unused but make
-  the heap index larger.
+  the index larger.
 
 ## 3. Interface
 
@@ -71,7 +75,7 @@ module BuddyAlloc {
   public type Stats = {
     unitBytes : Nat;
     regionPages : Nat;     // the block Region
-    bitmapPages : Nat;     // the bitmap Region
+    bitmapPages : Nat;     // the bitmap Region: 17 index pages, then records
     freeBlocks : [Nat];    // per class 0..31, free blocks
     liveBlocks : [Nat];    // per class 0..P, blocks currently allocated
     liveRunPages : Nat;    // pages in currently allocated runs
@@ -108,11 +112,8 @@ The functions behave as on `initial-package-var-size`, with these changes:
 ```motoko
 public type State = {
   region : Region;           // the blocks
-  bitmap : Region;           // one record per group, 15 per page
+  bitmap : Region;           // the top index, then one record per group, 15 per page
   shift : Nat64;             // the unit is 2^shift bytes
-  var leaf : [var Nat64];    // the top index: 32 words per 64 groups
-  l1 : [var Nat64];          // 64 words per class: 2048 words
-  l2 : [var Nat64];          // one word per class: 32 words
   var nonEmpty : Nat32;      // bit c: some block of class c is free
   freeBlocks : [var Nat];    // 32 counters
   liveBlocks : [var Nat];    // P + 1 counters
@@ -140,7 +141,8 @@ below G stays in one record.
 
 ### 4.2 Group records
 
-The record of group g is in the bitmap Region at page `g / 15`, at byte
+The record of group g is in the bitmap Region at page `17 + g / 15`, after
+the index, at byte
 `(g mod 15) · 4168` of that page. It has three areas of 64-bit words. Each
 area holds one level of every class that has that level:
 
@@ -191,8 +193,15 @@ use the same layout; only the block sizes change.
 
 ### 4.3 The top index
 
-The top index is on the heap. It finds a group with a free block of a
-class, and it holds the free bits of classes G and up.
+The top index is in pages 0–16 of the bitmap Region, in 64-bit words stored
+like those of the records. It finds a group with a free block of a class,
+and it holds the free bits of classes G and up. It has three parts:
+
+| Part   | Words of the bitmap Region | Word of                                  |
+| ------ | -------------------------- | ---------------------------------------- |
+| `l2`   | 0 – 31                     | `l2[c]` is word `c`                      |
+| `l1`   | 32 – 2,079                 | `l1[64c + i]` is word `32 + 64c + i`     |
+| `leaf` | 2,080 – 133,151            | `leaf[32b + c]` is word `2080 + 32b + c` |
 
 - **Leaf:** word `32b + c` covers groups `64b … 64b + 63`. Its bit j is
   about group `g = 64b + j`:
@@ -203,21 +212,26 @@ class, and it holds the free bits of classes G and up.
   `leaf[32(64i + k) + c]` is not zero.
 - **Level 2:** bit i of `l2[c]` is set exactly when `l1[64c + i]` is not
   zero.
-- **Classes:** bit c of `nonEmpty` is set exactly when `l2[c]` is not zero.
-- **Sizes:**
-  - `l1` and `l2` have fixed sizes, 16 KiB and 256 bytes, for the most groups
-    a Region can have: `2^(32−G) = 2^18`.
-  - The leaf grows with the Region: 256 bytes per 64 groups, which is 4
-    bytes per 256 KiB of Region with 16-byte units. When the Region
-    outgrows it, replace it with a copy twice as long.
+- **Classes:** bit c of `nonEmpty`, a field of the `State`, is set exactly
+  when `l2[c]` is not zero.
+- **Size:** fixed, for the most groups a Region can have, `2^(32−G) = 2^18`:
+  133,152 words, 1,065,216 bytes, which take 17 pages. `new` grows the
+  bitmap Region by these 17 pages; they start as zeros, which is the right
+  state.
+- **Page 0** holds `l2`, `l1` and the first 191 blocks of 32 leaf words: the
+  leaf words of groups 0 to 12,223. That is every group of a Region up to
+  2.98 GiB with 16-byte units, 1.49 GiB with 8-byte units or 5.97 GiB with
+  32-byte units. The leaf words of later groups are on pages 1 to 16. A
+  block of 32 leaf words never crosses a page.
 
 ### 4.4 Growth
 
 - **Block Region:** it grows in pages, as in 0.0.1. Its groups are
   `ceil(units / 2^G)`. The last group may be partial.
-- **Bitmap Region:** it has `ceil(groups / 15)` pages. Grow it before the
-  block Region, so that a failure leaves the block Region unchanged. Fresh
-  pages are zero, which is the right state: nothing in them is free yet.
+- **Bitmap Region:** it has `17 + ceil(groups / 15)` pages: the index from
+  creation on, then the records. Grow it before the block Region, so that a
+  failure leaves the block Region unchanged. Fresh pages are zero, which is
+  the right state: nothing in them is free yet.
 - **Past the end:** bits of units past the end of the block Region stay
   zero. `freeBlock` checks that a buddy lies inside the Region before it
   reads its bit.
@@ -261,10 +275,9 @@ freeRange(x, end):                  // frees [x, end) as the largest aligned blo
 
 grow(k):                            // returns the first unit of the new pages
   if regionPages + k > maxPages: fail
-  grow the bitmap Region to ceil(groups / 15) pages for the new size; fail if it can't
+  grow the bitmap Region to 17 + ceil(groups / 15) pages for the new size; fail if it can't
   old = Region.grow(region, k)
   if old == 0xFFFF_FFFF_FFFF_FFFF: fail
-  grow the leaf if needed
   return old · 2^P
 ```
 
@@ -338,58 +351,59 @@ Notes:
   their neighbors in any order. The result is the same: the largest aligned
   blocks of the free space.
 
-**Pages touched per operation.** Heap pages are charged like pages of
-stable memory, so the top index counts too. The model counted both on
-random sequences with units of 8 and 16 bytes, and on the UTXO size mix
-with 16-byte units:
+**Pages of the bitmap Region touched per operation**, counted by the model
+on random sequences with units of 8 and 16 bytes, and on the UTXO size mix
+with 16-byte units, in Regions of up to 12,224 groups:
 
-| Operation                          | Bitmap pages | Parts of the top index                                                      |
-| ---------------------------------- | ------------ | --------------------------------------------------------------------------- |
-| `alloc`, a block of 64 KiB or less | 1            | Always all three: `find` reads a word of `l2`, of `l1` and of the leaf      |
-| `free`, a block of 64 KiB or less  | 1            | The leaf in 67–70% of frees under churn, `l1` and `l2` in up to 27% and 15% |
-| `alloc`, a run                     | 0–1          | All three when it is cut from a free block; none when it takes fresh pages  |
-| `free`, a run                      | 0–2          | Always the leaf, `l1` and `l2` in up to 56% and 23%                         |
+| Operation                          | Pages | Which                                                                     |
+| ---------------------------------- | ----- | ------------------------------------------------------------------------- |
+| `alloc`, a block of 64 KiB or less | 2     | Index page 0, and the record of the group it is cut from                  |
+| `free`, a block of 64 KiB or less  | 1–2   | The record of its group, and index page 0 when the free changes the index |
+| `alloc`, a run                     | 0–2   | None when it takes fresh pages; else index page 0 and up to one record    |
+| `free`, a run                      | 1–3   | Index page 0, and the records of its first and last groups when partial   |
 
-- **Bitmap pages:** the record of the group a block is in or cut from.
-  Merging above G changes only the heap. A run touches no record when it
-  covers whole groups, and the records of its first and last groups when
-  they are partial.
 - **When `free` changes the index:** when the group gains its first free
-  block of a class, or loses its last one to a merge. That is frequent when
-  few blocks are free, as under steady churn, where the next `alloc` often
-  takes the block again. It is rare when many blocks are free: 0.1% of the
-  frees that freed all 200,000 blocks of the UTXO mix.
-- **Heap pages:** an operation reads or writes one word of each part it
-  touches, so it touches at most three heap pages, or more when a run's
-  leaf words lie on several pages. The garbage collector decides where the
-  three arrays are, so parts may share a page. The index is small: for the
-  UTXO set's 1.21 GB Region, the leaf is 18.5 KB, `l1` 16 KiB and `l2` 256
-  bytes. A message pays for each page once, however many operations it
-  runs.
-- **Not counted:** the `State` record with `nonEmpty` and the counters.
-  Every version, 0.0.1 included, keeps its state on the heap and touches it
-  on every operation.
+  block of a class, or loses its last one to a merge, and when a merge
+  reaches class G. That is frequent when few blocks are free, as under
+  steady churn, where the next `alloc` often takes the block again: 67–70%
+  of frees. It is rare when many blocks are free: 0.1% of the frees that
+  freed all 200,000 blocks of the UTXO mix.
+- **Larger Regions:** past 12,224 groups, the leaf words of later groups are
+  on index pages 1 to 16, so an operation can touch one or two of those
+  too. On a sequence with 8-byte units that grew to 41,504 groups, the model
+  counted at most 3 pages for a small `free`, 3 for a run's `alloc` and 5
+  for a run's `free`. Small `alloc`s stayed at 2, because the lowest offset
+  keeps them in the low groups.
+- **Once per message:** a message pays for each page once, however many
+  operations it runs. Index page 0 is shared by all of them.
+- **Heap:** only the `State` record with `nonEmpty` and the counters. Every
+  version, 0.0.1 included, keeps its state on the heap and touches it on
+  every operation.
 - **Block Region:** no page, beyond what the caller touches.
 
 **Space:**
 
-- **Bitmap Region:** 64 KiB per 15 groups. That is 1.67% of the block
-  Region with 16-byte units, 3.33% with 8-byte units and 0.83% with 32-byte
-  units. For the UTXO set it is 20.2 MB.
+- **Bitmap Region:** the index's 17 pages (1.06 MiB), then 64 KiB per 15
+  groups. The records are 1.67% of the block Region with 16-byte units,
+  3.33% with 8-byte units and 0.83% with 32-byte units. For the UTXO set
+  they are 20.2 MB.
 - **A second Region:** Motoko gives every Region physical memory in 8 MiB
-  steps, so the first record costs 8 MiB.
-- **Heap:** 16.3 KiB fixed, plus 4 bytes per group.
+  steps. The first step holds the index and 111 pages of records, for 1,665
+  groups: 416 MiB of blocks with 16-byte units.
+- **Heap:** nothing beyond the `State` record.
 - **Blocks:** no per-block overhead, as in 0.0.1.
 
-**Instructions:** not measured yet. `find` reads 4 words of the heap index
-and up to 3 words of a record. Each level of `setFree`, `clearFree` and the
-merge loop reads and writes one word.
+**Instructions:** not measured yet. `find` reads `nonEmpty`, 3 words of the
+index and up to 3 words of a record. Each level of `setFree`, `clearFree`
+and the merge loop reads and writes one word. Every word of the index and
+the records is a `Region.loadNat64` or `Region.storeNat64`, which costs more
+instructions than a heap access.
 
 ## 6. Worked examples
 
 With 16-byte units: P = 12, and a group is 4 pages (256 KiB). They run in
 sequence, starting from an empty allocator; offsets are in bytes. All of
-them use record 0, in page 0 of the bitmap Region, and the heap index.
+them use record 0, in page 17 of the bitmap Region, and the index in page 0.
 
 1. `alloc(91)`:
    - Class 3 (128 B).
@@ -449,10 +463,11 @@ After every operation:
    - In every record, as in section 4.2.
    - In the leaf, for every class below G and every group.
    - In `l1`, `l2` and `nonEmpty`.
-5. Bits past the end of the Region and the unused bits of records are
+5. Bits past the end of the Region, the unused bits of records, the unused
+   end of every page of records and the index words past the last group are
    zero.
-6. The Region has at most `maxPages` pages, and the bitmap Region has a
-   record for every group.
+6. The Region has at most `maxPages` pages, and the bitmap Region has the
+   index's 17 pages and a record for every group.
 7. The `stats()` counters match the free bits and the allocated blocks.
 
 The debug variant (`Tracked`) keeps the allocated blocks, as before, and
@@ -483,6 +498,9 @@ long tests.
 - **Limits:** `allocChecked` when the block Region can't grow, when the
   bitmap Region can't grow, and past `maxPages`. A failed grow changes
   nothing.
+- **A large Region:** more than 12,224 groups, so that the leaf words on
+  index pages 1 to 16 are used, with merges up to classes far above G. With
+  8-byte units that is 1.5 GiB of blocks.
 - **Upgrade:** the state, the bitmaps and the block contents survive a
   canister upgrade.
 - **Benchmarks:**
@@ -502,11 +520,11 @@ operation touches.
 |                                | 0.0.1            | Pair bits and lists       | This spec                                    |
 | ------------------------------ | ---------------- | ------------------------- | -------------------------------------------- |
 | Merging                        | no               | on `free`                 | on `free`                                    |
-| Pages for `free`               | 1                | up to 2k + 3              | 1, plus up to 3 of the index when it changes |
-| Pages for `alloc`              | 1, the block's   | 3, plus 1 per split       | 1, plus up to 3 of the index                 |
-| Pages to free a run of k pages | k                | at least k                | at most 2, plus up to 3 of the index         |
+| Pages for `free`               | 1                | up to 2k + 3              | 1, or 2 when it changes the index            |
+| Pages for `alloc`              | 1, the block's   | 3, plus 1 per split       | 2: index page 0 and a record                 |
+| Pages to free a run of k pages | k                | at least k                | at most 3                                    |
 | Runs reuse freed pages         | no               | no                        | yes                                          |
-| Extra space, 16-byte units     | none             | 0.78% and a second Region | 1.67%, a second Region, the heap index       |
+| Extra space, 16-byte units     | none             | 0.78% and a second Region | 1.67%, a second Region with a 1.06 MiB index |
 | Data in free blocks            | a 4-byte link    | two 4-byte links          | none                                         |
 | Order                          | last freed first | last freed first          | smallest class, lowest offset                |
 
@@ -519,23 +537,25 @@ operation touches.
   twice the space of the pair bits.
 - **`alloc` and the caller's write:** in 0.0.1, `alloc` touches the
   block's page, which the caller writes right after anyway. Here `alloc`
-  touches a bitmap page and reads the index, so an allocation and its
-  first write touch the block's page, a bitmap page and up to three heap
-  pages.
-- **`free`:** in 0.0.1 it writes the block's page. Here it writes a bitmap
-  page instead, plus the index when the group gains or loses a class: in
-  about two thirds of frees under steady churn.
+  touches index page 0 and a record, so an allocation and its first write
+  touch three pages. Index page 0 is shared by every operation of a
+  message.
+- **`free`:** in 0.0.1 it writes the block's page. Here it writes a record
+  instead, plus index page 0 when the free changes the index: in about two
+  thirds of frees under steady churn.
+- **Regions past 12,224 groups** can touch a page more, for leaf words on
+  index pages 1 to 16 (section 5).
 
 This spec is therefore not better on every count: it uses more space, an
-allocation and its first write touch up to four more pages, a `free` often
-touches more pages too, and its instructions are not measured yet. It
-doesn't replace [spec.md](spec.md). It replaces the merging plan in its
-section 9.
+allocation and its first write touch two more pages, a `free` often touches
+one more, and its instructions are not measured yet. It doesn't replace
+[spec.md](spec.md). It replaces the merging plan in its section 9.
 
 ## 10. Not in this spec
 
 - **Migration from 0.0.1 and `initial-package-var-size`:**
-  1. Create the bitmap Region and the index for the Region's size.
+  1. Create the bitmap Region with the index's 17 pages and a record for
+     every group of the Region.
   2. Walk every free list and call `freeBlock(c, p)` for each block on it.
      Pages of freed runs are on the page-class list and are freed the same
      way.

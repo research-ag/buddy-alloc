@@ -1,8 +1,9 @@
 """Model of the bitmap buddy allocator in docs/bitmap-spec.md.
 
-It follows the spec's layout bit for bit: group records in a bitmap Region,
-the top index on the heap. A reference computes the free blocks directly
-from the allocated ones, so every operation can be checked against it.
+It follows the spec's layout bit for bit: the top index in the first pages
+of a bitmap Region, then the group records. A reference computes the free
+blocks directly from the allocated ones, so every operation can be checked
+against it.
 
 All offsets and sizes are in units unless a name says bytes.
 """
@@ -18,6 +19,28 @@ REC_WORDS = 521  # 512 words of free bits, 8 of level 1, 1 of level 2
 RECS_PER_PAGE = WORDS_PER_PAGE // REC_WORDS  # 15
 AREA = [0, 512, 520]  # first word of the level-0, -1 and -2 areas in a record
 M64 = (1 << 64) - 1
+
+# The top index: words at the start of the bitmap Region.
+MAX_GROUPS = 1 << (32 - G)  # 2^18
+L2 = 0  # l2[c] is word L2 + c
+L1 = L2 + CLASSES  # l1[64c + i] is word L1 + 64c + i
+LEAF = L1 + 64 * CLASSES  # leaf[32b + c] is word LEAF + 32b + c
+INDEX_WORDS = LEAF + 32 * (MAX_GROUPS // 64)  # 133,152 words
+INDEX_PAGES = -(-INDEX_WORDS // WORDS_PER_PAGE)  # 17; the records follow
+LEAF_IN_PAGE_0 = (WORDS_PER_PAGE - LEAF) // 32 * 64  # groups: 12,224
+assert (INDEX_WORDS, INDEX_PAGES, LEAF_IN_PAGE_0) == (133_152, 17, 12_224)
+
+
+def l2_word(c):
+    return L2 + c
+
+
+def l1_word(c, i):
+    return L1 + 64 * c + i
+
+
+def leaf_word(c, b):
+    return LEAF + 32 * b + c
 
 
 def ctz(x):
@@ -59,26 +82,21 @@ class Alloc:
         self.page = 1 << self.P
         self.max_pages = (1 << (32 - self.P)) - 1
         self.R = 0  # Region size in units
-        self.bitmap = []  # 64-bit words; WORDS_PER_PAGE per Wasm page
-        self.leaf = []  # 32 words per 64 groups
-        self.l1 = [0] * (CLASSES * 64)
-        self.l2 = [0] * CLASSES
-        self.mask = 0
+        # The bitmap Region, in 64-bit words, WORDS_PER_PAGE per Wasm page. It
+        # starts with the index's pages, grown at creation.
+        self.bitmap = [0] * (INDEX_PAGES * WORDS_PER_PAGE)
+        self.mask = 0  # nonEmpty
         self.free_blocks = [0] * CLASSES
         self.live_blocks = [0] * (self.P + 1)
         self.live_run_pages = 0
         self.touched = set()  # bitmap Region pages touched by the current op
-        # Parts of the heap index touched by the current op: "l2", "l1", and
-        # ("leaf", n) for the leaf's n-th 64 KiB of words. Where the heap puts
-        # the arrays is up to the garbage collector.
-        self.index = set()
         self.max_region_pages = None  # to model Region.grow failing
 
     # -- bitmap words -------------------------------------------------------
 
     def rec_word(self, g, w):
         page, slot = divmod(g, RECS_PER_PAGE)
-        return page * WORDS_PER_PAGE + slot * REC_WORDS + w
+        return (INDEX_PAGES + page) * WORDS_PER_PAGE + slot * REC_WORDS + w
 
     def load(self, i):
         self.touched.add(i // WORDS_PER_PAGE)
@@ -103,54 +121,49 @@ class Alloc:
         w, b0 = self.field(g, level, c, 0)
         return (self.load(w) >> b0) & ((1 << n) - 1)
 
-    # -- the top index (heap) -------------------------------------------------
-
-    def leaf_word(self, c, b):
-        w = 32 * b + c
-        self.index.add(("leaf", w // WORDS_PER_PAGE))
-        return w
+    # -- the top index (words at the start of the bitmap Region) --------------
 
     def set_top(self, c, g):
         b, j = divmod(g, 64)
-        w = self.leaf_word(c, b)
-        was = self.leaf[w]
-        self.leaf[w] = was | (1 << j)
+        w = leaf_word(c, b)
+        was = self.load(w)
+        self.store(w, was | (1 << j))
         if was:
             return
         i, k = divmod(b, 64)
-        self.index.add("l1")
-        was = self.l1[64 * c + i]
-        self.l1[64 * c + i] = was | (1 << k)
+        w = l1_word(c, i)
+        was = self.load(w)
+        self.store(w, was | (1 << k))
         if was:
             return
-        self.index.add("l2")
-        was = self.l2[c]
-        self.l2[c] = was | (1 << i)
+        w = l2_word(c)
+        was = self.load(w)
+        self.store(w, was | (1 << i))
         if not was:
             self.mask |= 1 << c
 
     def clear_top(self, c, g):
         b, j = divmod(g, 64)
-        w = self.leaf_word(c, b)
-        v = self.leaf[w] & ~(1 << j)
-        self.leaf[w] = v
+        w = leaf_word(c, b)
+        v = self.load(w) & ~(1 << j)
+        self.store(w, v)
         if v:
             return
         i, k = divmod(b, 64)
-        self.index.add("l1")
-        v = self.l1[64 * c + i] & ~(1 << k)
-        self.l1[64 * c + i] = v
+        w = l1_word(c, i)
+        v = self.load(w) & ~(1 << k)
+        self.store(w, v)
         if v:
             return
-        self.index.add("l2")
-        v = self.l2[c] & ~(1 << i)
-        self.l2[c] = v
+        w = l2_word(c)
+        v = self.load(w) & ~(1 << i)
+        self.store(w, v)
         if not v:
             self.mask &= ~(1 << c)
 
     def top_bit(self, c, g):
         b, j = divmod(g, 64)
-        return (self.leaf[self.leaf_word(c, b)] >> j) & 1
+        return (self.load(leaf_word(c, b)) >> j) & 1
 
     # -- free bits ----------------------------------------------------------
 
@@ -195,10 +208,9 @@ class Alloc:
 
     def find(self, c):
         """The free block of class c with the lowest offset."""
-        self.index.update(("l2", "l1"))
-        i = ctz(self.l2[c])
-        b = 64 * i + ctz(self.l1[64 * c + i])
-        g = 64 * b + ctz(self.leaf[self.leaf_word(c, b)])
+        i = ctz(self.load(l2_word(c)))
+        b = 64 * i + ctz(self.load(l1_word(c, i)))
+        g = 64 * b + ctz(self.load(leaf_word(c, b)))
         if c >= G:
             return g << G
         top = levels(c) - 1
@@ -238,11 +250,9 @@ class Alloc:
         old = self.R
         self.R += k << self.P
         groups = (self.R + (1 << G) - 1) >> G
-        need = (groups + RECS_PER_PAGE - 1) // RECS_PER_PAGE
+        need = INDEX_PAGES + (groups + RECS_PER_PAGE - 1) // RECS_PER_PAGE
         while len(self.bitmap) < need * WORDS_PER_PAGE:
             self.bitmap += [0] * WORDS_PER_PAGE
-        while len(self.leaf) < 32 * ((groups + 63) // 64):
-            self.leaf += [0] * 32
         return old
 
     # -- interface ------------------------------------------------------------
@@ -257,7 +267,7 @@ class Alloc:
         return self.P + ceil_log2(k), k
 
     def alloc(self, size):
-        self.touched, self.index = set(), set()
+        self.touched = set()
         c, k = self.request(size)
         m = self.mask >> c
         if not m:
@@ -280,7 +290,7 @@ class Alloc:
         return x
 
     def free(self, x, size):
-        self.touched, self.index = set(), set()
+        self.touched = set()
         c, k = self.request(size)
         if k:
             self.free_range(x, x + (k << self.P))
@@ -309,8 +319,8 @@ class Alloc:
         """Every (class, offset) whose free bit is set."""
         out = set()
         for g in range(self.groups()):
-            for w in range(512):
-                word = self.bitmap[self.rec_word(g, w)]
+            base = self.rec_word(g, 0)
+            for w, word in enumerate(self.bitmap[base : base + 512]):
                 while word:
                     bit = ctz(word)
                     word &= word - 1
@@ -359,6 +369,11 @@ def check(a, live):
     # Summaries in every record, and the top index.
     groups = a.groups()
     for g in range(groups):
+        base = a.rec_word(g, 0)
+        if not any(a.bitmap[base : base + REC_WORDS]):
+            for c in range(G):  # an empty record: no summaries to check
+                assert not a.top_bit(c, g), (g, c)
+            continue
         for c in range(G):
             below = a.read_field(g, 0, c)
             for level in range(1, levels(c)):
@@ -373,16 +388,27 @@ def check(a, live):
         for w in (519, 520):  # the unused ends of the level-1 and -2 areas
             used = 62 if w == 519 else 6
             assert a.bitmap[a.rec_word(g, w)] >> used == 0
-    for b in range(len(a.leaf) // 32):
+    # The unused end of every record page.
+    for page in range(INDEX_PAGES, len(a.bitmap) // WORDS_PER_PAGE):
+        end = (page + 1) * WORDS_PER_PAGE
+        assert not any(a.bitmap[end - WORDS_PER_PAGE % REC_WORDS : end]), page
+    # The top index: leaf blocks in use, nothing past them, then l1 and l2.
+    nb = (groups + 63) // 64
+    for b in range(nb):
         for c in range(CLASSES):
-            word = a.leaf[32 * b + c]
+            word = a.bitmap[leaf_word(c, b)]
             assert word >> max(0, groups - 64 * b) == 0 or 64 * (b + 1) <= groups
             i, k = divmod(b, 64)
-            assert ((a.l1[64 * c + i] >> k) & 1) == (word != 0)
+            assert ((a.bitmap[l1_word(c, i)] >> k) & 1) == (word != 0)
+    end = INDEX_PAGES * WORDS_PER_PAGE
+    assert not any(a.bitmap[leaf_word(0, nb) : end]), "index bits past the last group"
     for c in range(CLASSES):
+        l2 = a.bitmap[l2_word(c)]
         for i in range(64):
-            assert ((a.l2[c] >> i) & 1) == (a.l1[64 * c + i] != 0)
-        assert ((a.mask >> c) & 1) == (a.l2[c] != 0)
+            l1 = a.bitmap[l1_word(c, i)]
+            assert ((l2 >> i) & 1) == (l1 != 0)
+            assert l1 >> max(0, min(64, nb - 64 * i)) == 0, (c, i)
+        assert ((a.mask >> c) & 1) == (l2 != 0)
     # No bit past the end of the Region: the reference already covers [0, R),
     # and free_set reads only whole groups, so a bit past R would show there.
     for (c, x) in free:
@@ -464,6 +490,42 @@ def limits_test():
     check(a, live)
 
 
+def large_test():
+    """More groups than index page 0 has leaf words for: with 8-byte units,
+    over 12,224 groups (1.5 GiB), so the leaf continues on pages 1 and up.
+    Runs of 1 to 8 MiB, mixed with small blocks, then everything freed."""
+    rng = random.Random(11)
+    a = Alloc(3)
+    live = {}
+
+    def size():
+        return rng.randint(1, 300) if rng.random() < 0.3 else rng.randint(1 << 20, 8 << 20)
+
+    step = 0
+    while a.groups() <= LEAF_IN_PAGE_0 + 2000:
+        step += 1
+        if live and rng.random() < 0.3:
+            x = rng.choice(list(live))
+            a.free(x, live.pop(x))
+        else:
+            z = size()
+            want = expected_alloc(a, live, z)
+            x = a.alloc(z)
+            assert x == want, (step, z, x, want)
+            live[x] = z
+        if step % 500 == 0:
+            check(a, live)
+    check(a, live)
+    order = list(live)
+    rng.shuffle(order)
+    for n, x in enumerate(order):
+        a.free(x, live.pop(x))
+        if n % 500 == 0:
+            check(a, live)
+    check(a, live)
+    assert a.free_set() == canonical(a, {})
+
+
 def examples_test():
     """The worked examples of the spec, section 6: 16-byte units, offsets in
     bytes. Each step lists the free blocks after it as (bytes, offset)."""
@@ -509,3 +571,5 @@ if __name__ == "__main__":
         print("unit", 1 << s, "bytes: ok", flush=True)
     random_test(4, 20000, seed=99, check_every=500)
     print("long run: ok")
+    large_test()
+    print("leaf past index page 0: ok")
