@@ -22,9 +22,9 @@ module {
   //   splits a page down to the class; later ones mostly find the halves of
   //   earlier splits, so a 16-byte allocation needs about one split on
   //   average.
-  // - On the IC, the first write to a 4 KiB page of stable memory in a
-  //   message costs extra. `free` writes a block's first 4 bytes, and so
-  //   do the splits; blocks of 4 KiB and more each sit on pages of their
+  // - On the IC, each 64 KiB Wasm page of stable memory that a message
+  //   accesses costs extra, once per message. `free` writes a block's
+  //   first 4 bytes, and so do the splits; a 64 KiB block is a page of its
   //   own.
 
   let ops = 1000;

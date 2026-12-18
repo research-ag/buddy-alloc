@@ -181,11 +181,11 @@ one size. The benchmarks are in
 - 100 KiB is a run of 2 pages: runs always take fresh pages, so every alloc
   row grows the Region for it. 64 KiB is the page class: it takes a whole
   page and never splits.
-- On the IC, the first write to a 4 KiB page of stable memory in a message
-  costs extra. A free writes the block's first 4 bytes, so freeing a block of
-  4 KiB or more always touches a page of its own, and freeing a run touches
-  each of its pages: freeing a 64 KiB block costs about 1_000 instructions
-  more than freeing a 16-byte one.
+- On the IC, each 64 KiB Wasm page of stable memory that a message accesses
+  costs extra, once per message. A free writes the block's first 4 bytes, so
+  freeing a 64 KiB block always touches a page of its own, and freeing a run
+  touches each of its pages: freeing a 64 KiB block costs about 1_000
+  instructions more than freeing a 16-byte one.
 - The cost doesn't depend on how full the allocator is: with the UTXO-set
   size mix, 1000 allocations cost 1.11 M, 1.10 M and 1.10 M instructions on
   allocators holding 1000, 10_000 and 100_000 blocks
