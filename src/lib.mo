@@ -27,7 +27,9 @@
 /// heap.free(p, 5);
 /// ```
 ///
-/// The design is specified in `docs/spec.md`, for a unit fixed at 16 bytes.
+/// The design is specified in
+/// [docs/spec.md](https://github.com/research-ag/buddy-alloc/blob/main/docs/spec.md),
+/// for a unit fixed at 16 bytes.
 import Nat "mo:core/Nat";
 import Nat32 "mo:core/Nat32";
 import Nat64 "mo:core/Nat64";

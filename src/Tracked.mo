@@ -32,6 +32,8 @@ import BuddyAlloc "lib";
 
 module {
 
+  /// A block, as in `BuddyAlloc`: its byte offset in the Region divided by the
+  /// unit.
   public type Ptr = BuddyAlloc.Ptr;
 
   public type Tracked = {
@@ -198,7 +200,9 @@ module {
     if (end != regionUnits) fail("the units from " # end.toText() # " to the end of the Region are in no block");
   };
 
-  /// The blocks on the free list of class n, from its head.
+  /// The blocks on the free list of class n, from its head. It follows the
+  /// links without a check, so on a list with a cycle it doesn't return:
+  /// call `check` or `checkState` first on an allocator that may be broken.
   public func freeList(state : BuddyAlloc.State, n : Nat) : [Ptr] {
     var list : [Ptr] = [];
     var p = state.heads[n];

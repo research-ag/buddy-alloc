@@ -1,6 +1,9 @@
 .dfx
+.icp/
 .mops
 .tmp
+build/
+skills-lock.json
 .vscode/
 .idea/
 .DS_Store

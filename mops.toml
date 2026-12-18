@@ -1,6 +1,6 @@
 [package]
 name = "buddy-alloc"
-version = "0.1.0"
+version = "0.0.1"
 description = "Buddy allocator for variable-size byte blocks in a single stable-memory Region: power-of-two classes from 16 B to 64 KiB, runs of whole pages above, no per-block header"
 repository = "https://github.com/research-ag/buddy-alloc"
 keywords = [ "allocator", "buddy", "region", "stable-memory", "malloc" ]
@@ -8,13 +8,16 @@ license = "Apache-2.0"
 files = [ "src/**/*.mo" ]
 
 [dependencies]
-core = "2.7.1"
+core = "2.7.2"
 
 [dev-dependencies]
 bench-helper = "0.0.4"
 
+[requirements]
+moc = "1.0.0"
+
 [toolchain]
-moc = "2.2.5"
+moc = "2.2.8"
 wasmtime = "51.0.0"
 pocket-ic = "15.0.0"
 wasm-opt = "133"
