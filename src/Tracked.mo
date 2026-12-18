@@ -2,6 +2,7 @@
 ///
 /// It wraps a `BuddyAlloc.State` and keeps every allocated block with its
 /// size, so it can catch what the allocator itself can't:
+///
 /// - a free with a wrong size,
 /// - a double free, or a free of a pointer that was never allocated,
 /// - an allocation that overlaps an allocated block.
@@ -93,6 +94,7 @@ module {
 
   /// Checks the invariants of an allocator against a complete list of its
   /// allocated blocks `(p, size)`:
+  ///
   /// 1. Every free block of class n is aligned to `unit · 2^n` and lies inside
   ///    the Region; every allocated block is aligned to its class (a run to a
   ///    page).
