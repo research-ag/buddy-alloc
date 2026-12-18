@@ -1,0 +1,495 @@
+"""Model of the bitmap buddy allocator in docs/bitmap-spec.md.
+
+It follows the spec's layout bit for bit: group records in a bitmap Region,
+the top index on the heap. A reference computes the free blocks directly
+from the allocated ones, so every operation can be checked against it.
+
+All offsets and sizes are in units unless a name says bytes.
+"""
+
+import random
+import sys
+
+G = 14  # a group is a block of class G: 2^14 units
+MAX_CLASS = 31  # a Ptr is a Nat32 count of units
+CLASSES = MAX_CLASS + 1
+WORDS_PER_PAGE = 65536 // 8
+REC_WORDS = 521  # 512 words of free bits, 8 of level 1, 1 of level 2
+RECS_PER_PAGE = WORDS_PER_PAGE // REC_WORDS  # 15
+AREA = [0, 512, 520]  # first word of the level-0, -1 and -2 areas in a record
+M64 = (1 << 64) - 1
+
+
+def ctz(x):
+    return (x & -x).bit_length() - 1
+
+
+def ceil_log2(n):
+    return (n - 1).bit_length()
+
+
+def levels(c):
+    """The levels of class c in a record: 0 = free bits, then summaries."""
+    if c < 2:
+        return 3
+    if c < 8:
+        return 2
+    return 1
+
+
+def level_bits(level, c):
+    return 1 << (G - c - 6 * level)
+
+
+def level_start(level, c):
+    """First bit of class c's field in the area of `level`."""
+    top = G + 1 - 6 * level
+    return (1 << top) - (1 << (top - c))
+
+
+class Fail(Exception):
+    pass
+
+
+class Alloc:
+    def __init__(self, unit_shift):
+        assert 3 <= unit_shift <= 16
+        self.s = unit_shift
+        self.P = 16 - unit_shift  # page class
+        self.page = 1 << self.P
+        self.max_pages = (1 << (32 - self.P)) - 1
+        self.R = 0  # Region size in units
+        self.bitmap = []  # 64-bit words; WORDS_PER_PAGE per Wasm page
+        self.leaf = []  # 32 words per 64 groups
+        self.l1 = [0] * (CLASSES * 64)
+        self.l2 = [0] * CLASSES
+        self.mask = 0
+        self.free_blocks = [0] * CLASSES
+        self.live_blocks = [0] * (self.P + 1)
+        self.live_run_pages = 0
+        self.touched = set()  # bitmap Region pages touched by the current op
+        self.max_region_pages = None  # to model Region.grow failing
+
+    # -- bitmap words -------------------------------------------------------
+
+    def rec_word(self, g, w):
+        page, slot = divmod(g, RECS_PER_PAGE)
+        return page * WORDS_PER_PAGE + slot * REC_WORDS + w
+
+    def load(self, i):
+        self.touched.add(i // WORDS_PER_PAGE)
+        return self.bitmap[i]
+
+    def store(self, i, v):
+        self.touched.add(i // WORDS_PER_PAGE)
+        self.bitmap[i] = v
+
+    def field(self, g, level, c, i):
+        """(word index, bit) of bit i of class c's field at `level` in record g."""
+        b = level_start(level, c) + i
+        return self.rec_word(g, AREA[level] + (b >> 6)), b & 63
+
+    def field_word(self, g, level, c, i):
+        """The bits of class c's field at `level` that share a word with bit i,
+        shifted so that bit 0 is the field's bit (i & ~63)."""
+        n = level_bits(level, c)
+        if n >= 64:
+            w, _ = self.field(g, level, c, i & ~63)
+            return self.load(w)
+        w, b0 = self.field(g, level, c, 0)
+        return (self.load(w) >> b0) & ((1 << n) - 1)
+
+    # -- the top index (heap) -------------------------------------------------
+
+    def set_top(self, c, g):
+        b, j = divmod(g, 64)
+        was = self.leaf[32 * b + c]
+        self.leaf[32 * b + c] = was | (1 << j)
+        if was:
+            return
+        i, k = divmod(b, 64)
+        was = self.l1[64 * c + i]
+        self.l1[64 * c + i] = was | (1 << k)
+        if was:
+            return
+        was = self.l2[c]
+        self.l2[c] = was | (1 << i)
+        if not was:
+            self.mask |= 1 << c
+
+    def clear_top(self, c, g):
+        b, j = divmod(g, 64)
+        v = self.leaf[32 * b + c] & ~(1 << j)
+        self.leaf[32 * b + c] = v
+        if v:
+            return
+        i, k = divmod(b, 64)
+        v = self.l1[64 * c + i] & ~(1 << k)
+        self.l1[64 * c + i] = v
+        if v:
+            return
+        v = self.l2[c] & ~(1 << i)
+        self.l2[c] = v
+        if not v:
+            self.mask &= ~(1 << c)
+
+    def top_bit(self, c, g):
+        b, j = divmod(g, 64)
+        return (self.leaf[32 * b + c] >> j) & 1
+
+    # -- free bits ----------------------------------------------------------
+
+    def is_free(self, c, x):
+        g = x >> G
+        if c >= G:
+            return self.top_bit(c, g)
+        i = (x & ((1 << G) - 1)) >> c
+        w, b = self.field(g, 0, c, i)
+        return (self.load(w) >> b) & 1
+
+    def set_free(self, c, x):
+        self.free_blocks[c] += 1
+        g = x >> G
+        if c >= G:
+            self.set_top(c, g)
+            return
+        i = (x & ((1 << G) - 1)) >> c
+        for level in range(levels(c)):
+            was = self.field_word(g, level, c, i)
+            w, b = self.field(g, level, c, i)
+            self.store(w, self.load(w) | (1 << b))
+            if was:
+                return
+            i >>= 6
+        self.set_top(c, g)  # the top field was empty
+
+    def clear_free(self, c, x):
+        self.free_blocks[c] -= 1
+        g = x >> G
+        if c >= G:
+            self.clear_top(c, g)
+            return
+        i = (x & ((1 << G) - 1)) >> c
+        for level in range(levels(c)):
+            w, b = self.field(g, level, c, i)
+            self.store(w, self.load(w) & ~(1 << b))
+            if self.field_word(g, level, c, i):
+                return
+            i >>= 6
+        self.clear_top(c, g)
+
+    def find(self, c):
+        """The free block of class c with the lowest offset."""
+        i = ctz(self.l2[c])
+        b = 64 * i + ctz(self.l1[64 * c + i])
+        g = 64 * b + ctz(self.leaf[32 * b + c])
+        if c >= G:
+            return g << G
+        top = levels(c) - 1
+        i = ctz(self.field_word(g, top, c, 0))
+        for level in range(top - 1, -1, -1):
+            i = 64 * i + ctz(self.field_word(g, level, c, 64 * i))
+        return (g << G) + (i << c)
+
+    # -- blocks -------------------------------------------------------------
+
+    def free_block(self, c, x):
+        """Frees block (c, x), merging it with free buddies."""
+        while c < MAX_CLASS:
+            b = x ^ (1 << c)
+            if b + (1 << c) > self.R or not self.is_free(c, b):
+                break
+            self.clear_free(c, b)
+            x = min(x, b)
+            c += 1
+        self.set_free(c, x)
+
+    def free_range(self, x, end):
+        """Frees [x, end) as the largest aligned blocks, left to right."""
+        while x < end:
+            c = min(ctz(x) if x else MAX_CLASS, MAX_CLASS)
+            while x + (1 << c) > end:
+                c -= 1
+            self.free_block(c, x)
+            x += 1 << c
+
+    def grow(self, k):
+        pages = self.R >> self.P
+        if pages + k > self.max_pages:
+            raise Fail("past maxPages")
+        if self.max_region_pages is not None and pages + k > self.max_region_pages:
+            raise Fail("Region.grow failed")
+        old = self.R
+        self.R += k << self.P
+        groups = (self.R + (1 << G) - 1) >> G
+        need = (groups + RECS_PER_PAGE - 1) // RECS_PER_PAGE
+        while len(self.bitmap) < need * WORDS_PER_PAGE:
+            self.bitmap += [0] * WORDS_PER_PAGE
+        while len(self.leaf) < 32 * ((groups + 63) // 64):
+            self.leaf += [0] * 32
+        return old
+
+    # -- interface ------------------------------------------------------------
+
+    def request(self, size):
+        """(class, pages of a run or 0) for a size in bytes."""
+        assert size >= 1
+        n = -(-size >> self.s) if size & ((1 << self.s) - 1) else size >> self.s
+        if n <= self.page:
+            return ceil_log2(n), 0
+        k = -(-size // 65536)
+        return self.P + ceil_log2(k), k
+
+    def alloc(self, size):
+        self.touched = set()
+        c, k = self.request(size)
+        m = self.mask >> c
+        if not m:
+            if k:
+                x = self.grow(k)  # a run takes k fresh pages
+                self.live_run_pages += k
+                return x
+            self.free_block(self.P, self.grow(1))
+            m = self.mask >> c
+        d = c + ctz(m)
+        x = self.find(d)
+        self.clear_free(d, x)
+        for e in range(d - 1, c - 1, -1):
+            self.set_free(e, x + (1 << e))
+        if k:
+            self.free_range(x + (k << self.P), x + (1 << c))
+            self.live_run_pages += k
+        else:
+            self.live_blocks[c] += 1
+        return x
+
+    def free(self, x, size):
+        self.touched = set()
+        c, k = self.request(size)
+        if k:
+            self.free_range(x, x + (k << self.P))
+            self.live_run_pages -= k
+        else:
+            self.free_block(c, x)
+            self.live_blocks[c] -= 1
+
+    # -- reading the whole state, for checks ------------------------------------
+
+    def groups(self):
+        return (self.R + (1 << G) - 1) >> G
+
+    def read_field(self, g, level, c):
+        """Class c's whole field at `level` in record g, as one integer."""
+        n = level_bits(level, c)
+        start = level_start(level, c)
+        v = 0
+        for k in range((n + 63) // 64):
+            b = start + 64 * k
+            word = self.bitmap[self.rec_word(g, AREA[level] + (b >> 6))]
+            v |= (word >> (b & 63)) << (64 * k)
+        return v & ((1 << n) - 1)
+
+    def free_set(self):
+        """Every (class, offset) whose free bit is set."""
+        out = set()
+        for g in range(self.groups()):
+            for w in range(512):
+                word = self.bitmap[self.rec_word(g, w)]
+                while word:
+                    bit = ctz(word)
+                    word &= word - 1
+                    b = 64 * w + bit
+                    c = G + 1 - ceil_log2((1 << (G + 1)) - b)
+                    assert c < G, "a bit past the last class field is set"
+                    out.add((c, (g << G) + ((b - level_start(0, c)) << c)))
+            for c in range(G, CLASSES):
+                if self.top_bit(c, g):
+                    out.add((c, g << G))
+        return out
+
+
+# -- reference ---------------------------------------------------------------
+
+
+def extent(a, x, size):
+    c, k = a.request(size)
+    return (x, x + (k << a.P)) if k else (x, x + (1 << c))
+
+
+def canonical(a, live):
+    """The free blocks that eager merging leaves: the largest aligned blocks
+    covering each gap between allocated extents, left to right."""
+    spans = sorted(extent(a, x, size) for x, size in live.items())
+    out, at = set(), 0
+    for lo, hi in spans + [(a.R, a.R)]:
+        assert lo >= at, "overlap"
+        x = at
+        while x < lo:
+            c = min(ctz(x) if x else MAX_CLASS, MAX_CLASS)
+            while x + (1 << c) > lo:
+                c -= 1
+            out.add((c, x))
+            x += 1 << c
+        at = hi
+    assert at == a.R
+    return out
+
+
+def check(a, live):
+    free = a.free_set()
+    assert free == canonical(a, live), "free bits differ from the reference"
+    for c in range(CLASSES):
+        assert a.free_blocks[c] == sum(1 for (d, _) in free if d == c)
+    # Summaries in every record, and the top index.
+    groups = a.groups()
+    for g in range(groups):
+        for c in range(G):
+            below = a.read_field(g, 0, c)
+            for level in range(1, levels(c)):
+                want = 0
+                for i in range(level_bits(level, c)):
+                    if (below >> (64 * i)) & M64:
+                        want |= 1 << i
+                field = a.read_field(g, level, c)
+                assert field == want, (g, c, level)
+                below = field
+            assert a.top_bit(c, g) == (below != 0), (g, c)
+        for w in (519, 520):  # the unused ends of the level-1 and -2 areas
+            used = 62 if w == 519 else 6
+            assert a.bitmap[a.rec_word(g, w)] >> used == 0
+    for b in range(len(a.leaf) // 32):
+        for c in range(CLASSES):
+            word = a.leaf[32 * b + c]
+            assert word >> max(0, groups - 64 * b) == 0 or 64 * (b + 1) <= groups
+            i, k = divmod(b, 64)
+            assert ((a.l1[64 * c + i] >> k) & 1) == (word != 0)
+    for c in range(CLASSES):
+        for i in range(64):
+            assert ((a.l2[c] >> i) & 1) == (a.l1[64 * c + i] != 0)
+        assert ((a.mask >> c) & 1) == (a.l2[c] != 0)
+    # No bit past the end of the Region: the reference already covers [0, R),
+    # and free_set reads only whole groups, so a bit past R would show there.
+    for (c, x) in free:
+        assert x + (1 << c) <= a.R
+    # Counters of allocated blocks.
+    lb = [0] * (a.P + 1)
+    rp = 0
+    for x, size in live.items():
+        c, k = a.request(size)
+        if k:
+            rp += k
+        else:
+            lb[c] += 1
+    assert lb == a.live_blocks and rp == a.live_run_pages
+
+
+def expected_alloc(a, live, size):
+    """What alloc must return: the lowest free block of the smallest class
+    that fits, or the start of the grown pages."""
+    c, k = a.request(size)
+    free = canonical(a, live)
+    fits = [(d, x) for (d, x) in free if d >= c]
+    if fits:
+        d = min(d for d, _ in fits)
+        return min(x for (e, x) in fits if e == d)
+    return a.R
+
+
+# -- tests -------------------------------------------------------------------
+
+
+def random_size(rng):
+    r = rng.random()
+    if r < 0.80:
+        return rng.randint(1, 300)
+    if r < 0.95:
+        return rng.randint(301, 65536)
+    return rng.randint(65537, 600_000)
+
+
+def random_test(unit_shift, ops, seed, check_every=1):
+    rng = random.Random(seed)
+    a = Alloc(unit_shift)
+    live = {}
+    for step in range(ops):
+        if live and rng.random() < 0.45:
+            x = rng.choice(list(live))
+            a.free(x, live.pop(x))
+        else:
+            size = random_size(rng)
+            want = expected_alloc(a, live, size)
+            x = a.alloc(size)
+            assert x == want, (step, size, x, want)
+            assert x not in live
+            live[x] = size
+        if step < 300 or step % check_every == 0:
+            check(a, live)
+    # Free everything: the Region must end as its largest aligned blocks.
+    for x in list(live):
+        a.free(x, live.pop(x))
+    check(a, live)
+    return a
+
+
+def limits_test():
+    a = Alloc(4)
+    a.max_region_pages = 3
+    live = {}
+    x = a.alloc(100_000)  # 2 pages
+    live[x] = 100_000
+    try:
+        a.alloc(70_000)  # 2 more: past the Region's limit
+        raise AssertionError("expected a failure")
+    except Fail:
+        pass
+    check(a, live)  # a failed grow leaves everything as it was
+    y = a.alloc(16)  # 1 more page fits
+    live[y] = 16
+    check(a, live)
+
+
+def examples_test():
+    """The worked examples of the spec, section 6: 16-byte units, offsets in
+    bytes. Each step lists the free blocks after it as (bytes, offset)."""
+    a = Alloc(4)
+    live = {}
+
+    def free_blocks():
+        return sorted(((1 << (c + 4)), x * 16) for c, x in a.free_set())
+
+    def alloc(size, want, free):
+        x = a.alloc(size)
+        live[x] = size
+        check(a, live)
+        assert x * 16 == want, (size, x * 16)
+        assert free_blocks() == sorted(free), free_blocks()
+        return x
+
+    def free(x, free):
+        a.free(x, live.pop(x))
+        check(a, live)
+        assert free_blocks() == sorted(free), free_blocks()
+
+    KiB = 1024
+    halves = lambda lo, hi, base: [(1 << n, base + (1 << n)) for n in range(lo, hi)]
+    p = alloc(91, 0, halves(7, 16, 0))  # 128 B at 128 … 32 KiB at 32768
+    free(p, [(64 * KiB, 0)])
+    r = alloc(150 * KiB, 64 * KiB, [(64 * KiB, 0)])
+    assert a.R >> a.P == 4
+    free(r, [(256 * KiB, 0)])
+    r = alloc(100 * KiB, 0, [(128 * KiB, 128 * KiB)])
+    q = alloc(16, 128 * KiB, halves(4, 17, 128 * KiB))
+    free(r, [(128 * KiB, 0)] + halves(4, 17, 128 * KiB))
+    free(q, [(256 * KiB, 0)])
+    assert a.R >> a.P == 4
+
+
+if __name__ == "__main__":
+    examples_test()
+    print("worked examples: ok")
+    limits_test()
+    for s in (3, 4, 5, 10, 16):
+        random_test(s, 1500, seed=s, check_every=10)
+        print("unit", 1 << s, "bytes: ok", flush=True)
+    random_test(4, 20000, seed=99, check_every=500)
+    print("long run: ok")
